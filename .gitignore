@@ -1,0 +1,20 @@
+# Dependencies & build output
+node_modules
+dist
+dist-ssr
+*.local
+
+# Environment files (keep .env.example tracked)
+.env
+.env.*
+!.env.example
+
+# Vercel
+.vercel
+
+# Confidential assignment documents
+*.pdf
+
+# Logs & editor files
+npm-debug.log*
+.DS_Store
