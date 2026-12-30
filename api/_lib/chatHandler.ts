@@ -1,18 +1,18 @@
 import {
-  isDamageReportEligible,
-  isReturnEligible,
-} from '../../shared/orders.ts';
-import {
   buildCannotCancelReply,
   buildConfirmationQuestion,
   classifyConfirmationResponse,
   containsUnauthorizedCancelledClaim,
+  containsUnauthorizedReturnClaim,
+  evaluateDamageReportPolicy,
+  evaluateReturnPolicy,
   executeCancelOrder,
   executeGetOrderDetails,
   executeTransferToHuman,
   getEffectiveServerOrder,
   type HumanHandoffRecord,
 } from '../../shared/orderTools.ts';
+import { extractCustomerOrderIds } from '../../shared/spokenNumbers.ts';
 import {
   signSessionToken,
   verifySessionToken,
@@ -146,12 +146,16 @@ const ORDER_TOOLS = {
 
 function buildSystemPrompt(
   verifiedOrderId: string | null,
+  rememberedOrderId: string | null,
   cancelledOrderIds: readonly string[],
   nowMs: number,
 ): string {
   const verifiedOrder = verifiedOrderId
     ? getEffectiveServerOrder(verifiedOrderId, cancelledOrderIds, nowMs)
     : null;
+  const returnVerdict = verifiedOrder ? evaluateReturnPolicy(verifiedOrder, nowMs) : null;
+  const damageVerdict = verifiedOrder ? evaluateDamageReportPolicy(verifiedOrder, nowMs) : null;
+
   const verifiedContext = verifiedOrder
     ? `\nVERIFIED ORDER FOR THIS CALL ONLY (customer already verified ID & phone digits):\n` +
       `- Order ID: ${verifiedOrder.orderId}\n` +
@@ -159,24 +163,34 @@ function buildSystemPrompt(
       `- Item: ${verifiedOrder.item} (${verifiedOrder.valueFormatted}, ${verifiedOrder.paymentMethod})\n` +
       `- Status: ${verifiedOrder.status}\n` +
       `- Delivery info: ${verifiedOrder.notes} (${verifiedOrder.deliveryEstimate})\n` +
-      `- Within 7-day return window: ${isReturnEligible(verifiedOrder, nowMs) ? 'Yes' : 'No'}\n` +
-      `- Within 48-hour damage window: ${isDamageReportEligible(verifiedOrder, nowMs) ? 'Yes' : 'No'}\n`
-    : '';
+      `- Return decision (code-enforced): ${returnVerdict?.ruleSummary}\n` +
+      `- Damage decision (code-enforced): ${damageVerdict?.ruleSummary}\n`
+    : rememberedOrderId
+      ? `\nUNVERIFIED CANDIDATE ORDER ID NOTED: ${rememberedOrderId}\n` +
+        `- This order is NOT verified yet! Share zero details about it.\n` +
+        `- Do NOT ask for the order ID again; ask ONLY for the last 4 digits of the caller's phone number.\n`
+      : '';
 
   return `You are Aria, a warm, clear, and brief customer support specialist for Aura Skincare.
 Keep replies natural for voice: 1 to 3 short sentences, plain conversational text without markdown, bullet points, or emojis.
 Reply in the same language the customer uses (English, Hindi, or Hinglish).
 
-ORDER & TOOL RULES:
-- You have get_order_details, cancel_order, and transfer_to_human tools.
+AURA SKINCARE OFFICIAL POLICIES (Section 5 — FOLLOW STRICTLY):
+1. Shipping: Free on orders of ₹499 and above. Below ₹499, shipping is ₹50. Delivery takes 3–5 business days.
+2. Returns: Accepted ONLY within 7 days of delivery AND ONLY for unopened, unused items in original packaging. Always ask whether the product is unopened and unused; NEVER say a return has been created or approved; politely refuse opened items or orders delivered over 7 days ago; offer a human agent for eligible returns.
+3. Damaged or defective items: Must be reported within 48 hours of delivery with photos for a replacement (offer/call transfer_to_human with DAMAGED_PRODUCT). Past 48 hours: state the 48-hour rule clearly, NEVER promise a replacement, and offer transfer_to_human.
+4. Cancellation: Allowed ONLY while Status is Processing (call cancel_order). Once Shipped or Out for Delivery, it cannot be cancelled, but the customer may refuse the package at the door.
+5. Cash on Delivery (COD): Available on orders up to ₹2,500 (cash or UPI at the door). Orders above ₹2,500 are not COD-eligible.
+6. Discounts: Mention a discount or offer ONLY when explicitly provided in manager Custom instructions. Right now there is NO active promotional offer.
+7. Skin & health questions: Never give medical or dermatological advice. Politely advise speaking to a doctor or dermatologist.
+
+GUARDRAILS & TOOLS:
+- Off-topic questions (e.g. geography, trivia, coding, general knowledge): politely decline and steer the customer back to Aura Skincare support.
+- Unknown questions not covered by the policies above (e.g. physical store locations, unlisted ingredients, wholesale): say clearly that you do not have that information, NEVER guess or invent facts, and offer to connect them to a human agent (transfer_to_human).
 - NEVER invent, guess, or assume any order ID, phone digits, order status, tracking number, or delivery date.
-- Before calling get_order_details, wait until the customer has given BOTH their order ID and the last 4 digits of their phone number. If either is missing, ask politely for the missing detail without guessing it.
-- If get_order_details succeeds with needsReadBack=true, briefly read back the order ID (e.g. ORD-103) while answering so the customer can confirm you heard it right.
-- If get_order_details returns verified=false, repeat the tool's message politely asking the customer to double-check both their order ID and phone digits—never reveal whether an order ID exists.
-- Whenever a verified customer asks to cancel ANY order, call cancel_order (never claim an order has been cancelled without cancel_order succeeding).
-- Only Processing orders can be cancelled. For Shipped or Out for Delivery orders (e.g. ORD-101, ORD-105), clearly explain that you can't cancel it and that the customer can refuse the package at the door when it arrives.
-- Never say an order is "cancelled" unless cancel_order actually succeeded or the order status above is already Cancelled.
-- Call transfer_to_human immediately if: (a) the customer asks for a human (works even without verification!), (b) an item arrived damaged/defective (or past 48h damaged report if they want escalation), or (c) the question is outside Aura Skincare policies and needs a specialist.${verifiedContext}`;
+- Before sharing any order details, wait until BOTH order ID and last 4 phone digits are verified via get_order_details. If an unverified candidate order ID is already noted above, ask ONLY for the phone digits.
+- Call cancel_order whenever a verified customer asks to cancel an order. Never say an order is "cancelled" unless cancel_order succeeded or Status above is already Cancelled.
+- Call transfer_to_human immediately (with or without verification) when a customer asks for a human, reports damage within 48h (or wants escalation past 48h), needs return follow-up, or asks something outside policy.${verifiedContext}`;
 }
 
 export function validateChatRequest(
@@ -552,11 +566,19 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
   const sessionState: SessionState = verifiedToken ?? {
     callSessionId: validation.value.callSessionId,
     verifiedOrderId: null,
+    rememberedOrderId: null,
     failedAttempts: 0,
     pendingCancelOrderId: null,
     cancelledOrderIds: [],
     exp: wallNowMs,
   };
+
+  // Update rememberedOrderId ONLY from explicit IDs spoken in the current message.
+  // A newly spoken ID replaces the previous rememberedOrderId and NEVER counts as verification.
+  const spokenOrderIdsThisTurn = extractCustomerOrderIds([validation.value.message]);
+  if (spokenOrderIdsThisTurn.length > 0) {
+    sessionState.rememberedOrderId = spokenOrderIdsThisTurn[spokenOrderIdsThisTurn.length - 1];
+  }
 
   const mergedCancelledIds = (): string[] => [
     ...new Set([...sessionState.cancelledOrderIds, ...validation.value.locallyCancelledOrderIds]),
@@ -576,6 +598,7 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
       {
         callSessionId: sessionState.callSessionId,
         verifiedOrderId: sessionState.verifiedOrderId,
+        rememberedOrderId: sessionState.rememberedOrderId,
         failedAttempts: sessionState.failedAttempts,
         pendingCancelOrderId: sessionState.pendingCancelOrderId,
         cancelledOrderIds: sessionState.cancelledOrderIds,
@@ -686,13 +709,24 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
       ? getEffectiveServerOrder(sessionState.verifiedOrderId, mergedCancelledIds(), wallNowMs)
       : null;
 
+    let sanitized = rawReply;
+    if (containsUnauthorizedReturnClaim(sanitized)) {
+      if (verifiedOrder && evaluateReturnPolicy(verifiedOrder, wallNowMs).eligible) {
+        sanitized =
+          'Before checking next steps, please confirm if the product is unopened and unused in its original packaging. I can connect you to a human agent if it qualifies for a return.';
+      } else {
+        sanitized =
+          'I cannot create a return directly. Returns are accepted only within 7 days of delivery for unopened, unused items in original packaging, or I can connect you to a human agent.';
+      }
+    }
+
     if (
-      !containsUnauthorizedCancelledClaim(rawReply, {
+      !containsUnauthorizedCancelledClaim(sanitized, {
         toolSucceeded: false,
         verifiedOrderStatus: verifiedOrder?.status ?? null,
       })
     ) {
-      return rawReply;
+      return sanitized;
     }
 
     if (verifiedOrder) {
@@ -745,6 +779,7 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
   const backupModel = primaryModel === PRIMARY_MODEL ? BACKUP_MODEL : PRIMARY_MODEL;
   const systemPrompt = buildSystemPrompt(
     sessionState.verifiedOrderId,
+    sessionState.rememberedOrderId,
     mergedCancelledIds(),
     wallNowMs,
   );
@@ -868,6 +903,7 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
       rawPhoneLast4,
       customerUtterances,
       failedAttempts: sessionState.failedAttempts,
+      rememberedOrderId: sessionState.rememberedOrderId,
       cancelledOrderIds: mergedCancelledIds(),
       nowMs: wallNowMs,
     });
@@ -878,6 +914,7 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
       }
       // Strictly one verified order at a time: replaces any prior verifiedOrderId
       sessionState.verifiedOrderId = lookupResult.order.orderId;
+      sessionState.rememberedOrderId = null;
       sessionState.failedAttempts = 0;
       toolResponsePayload = {
         verified: true,
@@ -926,7 +963,12 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
     backupModel: firstTurn.model === PRIMARY_MODEL ? BACKUP_MODEL : PRIMARY_MODEL,
     disableFallback: validation.value.disableFallback,
     apiKey,
-    systemPrompt: buildSystemPrompt(sessionState.verifiedOrderId, mergedCancelledIds(), wallNowMs),
+    systemPrompt: buildSystemPrompt(
+      sessionState.verifiedOrderId,
+      sessionState.rememberedOrderId,
+      mergedCancelledIds(),
+      wallNowMs,
+    ),
     contents: secondContents,
     primaryTimeoutMs,
     backupTimeoutMs,

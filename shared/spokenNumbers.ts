@@ -240,13 +240,27 @@ export function extractCustomerOrderIds(customerMessages: readonly string[]): st
       found.add(`ORD-${match[1]}`);
     }
 
-    const { digitStream } = tokenizeSpokenDigits(normalized);
+    const { digitStream, usedSpokenWords } = tokenizeSpokenDigits(normalized);
     const hasOrderCue = /\b(?:order|ord)\b|ऑर्डर|आर्डर/i.test(normalized);
     if (hasOrderCue) {
       const runs = digitStream.match(/\d{3,}/g) ?? [];
       for (const run of runs) {
         found.add(`ORD-${run.slice(0, 3)}`);
       }
+      continue;
+    }
+
+    // Also allow bare 3-digit codes (e.g. "103" or "one zero three") without stealing shipping/COD amounts or 4-digit phones
+    const trimmed = normalized.trim();
+    const isExactBareDigits = /^\d{3}$/.test(trimmed);
+    const isPureSpoken3Digits =
+      usedSpokenWords &&
+      /^\d{3}$/.test(digitStream) &&
+      !/\b(?:shipping|cod|cash|rupees|rs|inr|off|discount|hours?|days?|percent|delivery)\b|₹/i.test(
+        trimmed,
+      );
+    if (isExactBareDigits || isPureSpoken3Digits) {
+      found.add(`ORD-${digitStream}`);
     }
   }
   return [...found];

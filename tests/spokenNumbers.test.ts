@@ -90,4 +90,10 @@ test('extractCustomerOrderIds and extractCustomerPhoneLast4s combine half-given 
 
   // Order ID 103 must not be treated as a 4-digit phone suffix
   assert.deepStrictEqual(extractCustomerPhoneLast4s(['Check ORD-103']), []);
+
+  // Bare 3-digit codes count as order IDs, while shipping amounts & 4-digit phones do not
+  assert.deepStrictEqual(extractCustomerOrderIds(['103']), ['ORD-103']);
+  assert.deepStrictEqual(extractCustomerOrderIds(['one zero three']), ['ORD-103']);
+  assert.deepStrictEqual(extractCustomerOrderIds(['What about ₹499 shipping?']), []);
+  assert.deepStrictEqual(extractCustomerOrderIds(['1177']), []);
 });

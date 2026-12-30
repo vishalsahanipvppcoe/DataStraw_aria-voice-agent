@@ -20,6 +20,79 @@ export const UNIFORM_VERIFICATION_ERROR =
 export const VERIFICATION_LOCKED_ERROR =
   'Too many unsuccessful verification attempts in this call. Please double-check your details or ask to connect with a human agent.';
 
+export const FREE_SHIPPING_THRESHOLD_INR = 499;
+export const STANDARD_SHIPPING_FEE_INR = 50;
+export const COD_MAX_ORDER_INR = 2500;
+
+/**
+ * Computes shipping fee strictly in code: ₹0 for orders >= ₹499, else ₹50.
+ */
+export function evaluateShippingFee(orderValueInr: number): number {
+  return orderValueInr >= FREE_SHIPPING_THRESHOLD_INR ? 0 : STANDARD_SHIPPING_FEE_INR;
+}
+
+/**
+ * Returns true strictly when order value <= ₹2,500.
+ */
+export function isCodEligible(orderValueInr: number): boolean {
+  return orderValueInr <= COD_MAX_ORDER_INR;
+}
+
+export interface PolicyWindowVerdict {
+  eligible: boolean;
+  ruleSummary: string;
+}
+
+/**
+ * Enforces the 7-day unopened/unused return window in code using relative timestamps.
+ */
+export function evaluateReturnPolicy(
+  order: AuraOrder,
+  nowMs: number = Date.now(),
+): PolicyWindowVerdict {
+  if (order.status !== 'Delivered') {
+    return {
+      eligible: false,
+      ruleSummary: `Order ${order.orderId} is ${order.status}, not Delivered, so a return does not apply.`,
+    };
+  }
+  if (isReturnEligible(order, nowMs)) {
+    return {
+      eligible: true,
+      ruleSummary: `Order ${order.orderId} IS within the 7-day return window ONLY if unopened and unused in original packaging. Ask whether it is unopened and unused, NEVER say a return was created or approved, and offer transfer_to_human (RETURN_FOLLOWUP) if eligible.`,
+    };
+  }
+  return {
+    eligible: false,
+    ruleSummary: `Order ${order.orderId} is PAST the 7-day return window. Politely refuse the return and explain returns are only accepted within 7 days of delivery for unopened, unused items.`,
+  };
+}
+
+/**
+ * Enforces the 48-hour damaged/defective replacement window in code using relative timestamps.
+ */
+export function evaluateDamageReportPolicy(
+  order: AuraOrder,
+  nowMs: number = Date.now(),
+): PolicyWindowVerdict {
+  if (order.status !== 'Delivered') {
+    return {
+      eligible: false,
+      ruleSummary: `Order ${order.orderId} is ${order.status}. Damaged-item reports apply within 48 hours of delivery.`,
+    };
+  }
+  if (isDamageReportEligible(order, nowMs)) {
+    return {
+      eligible: true,
+      ruleSummary: `Order ${order.orderId} IS within the 48-hour damage-report window. Mention that photos are required for a replacement and call transfer_to_human (DAMAGED_PRODUCT).`,
+    };
+  }
+  return {
+    eligible: false,
+    ruleSummary: `Order ${order.orderId} is PAST the 48-hour damaged-item window. State the 48-hour rule clearly, promise NO replacement, and offer to connect to a human agent (transfer_to_human with DAMAGED_PRODUCT -> server marks DAMAGED_PAST_48H).`,
+  };
+}
+
 export type GetOrderDetailsResult =
   | {
       ok: true;
@@ -38,6 +111,8 @@ export type GetOrderDetailsResult =
         deliveryEstimate: string;
         returnEligible: boolean;
         damageReportEligible: boolean;
+        returnPolicyRule: string;
+        damagePolicyRule: string;
       };
       needsReadBack: boolean;
     }
@@ -46,6 +121,7 @@ export type GetOrderDetailsResult =
       verified: false;
       code:
         | 'MISSING_INPUT'
+        | 'MISSING_PHONE_ONLY'
         | 'CUSTOMER_MUST_PROVIDE'
         | 'VERIFICATION_MISMATCH'
         | 'VERIFICATION_LOCKED';
@@ -64,6 +140,7 @@ export function executeGetOrderDetails(params: {
   rawPhoneLast4: string;
   customerUtterances: readonly string[];
   failedAttempts: number;
+  rememberedOrderId?: string | null;
   cancelledOrderIds?: readonly string[];
   nowMs?: number;
 }): GetOrderDetailsResult {
@@ -79,8 +156,9 @@ export function executeGetOrderDetails(params: {
 
   const parsedOrder = parseOrderId(params.rawOrderId);
   const parsedPhone = parsePhoneLast4(params.rawPhoneLast4);
+  const candidateOrderId = parsedOrder.orderId ?? params.rememberedOrderId ?? null;
 
-  if (!parsedOrder.orderId || !parsedPhone.digits) {
+  if (!candidateOrderId) {
     return {
       ok: false,
       verified: false,
@@ -91,27 +169,37 @@ export function executeGetOrderDetails(params: {
     };
   }
 
+  if (!parsedPhone.digits) {
+    return {
+      ok: false,
+      verified: false,
+      code: 'MISSING_PHONE_ONLY',
+      message: `The caller already gave order ID ${candidateOrderId}, but it is NOT verified yet. Ask ONLY for the last 4 digits of their phone number—do NOT ask for their order ID again.`,
+      countAsFailedAttempt: false,
+    };
+  }
+
   // Anti-hallucination guard: confirm the customer themselves actually spoke both values.
   const customerOrderIds = extractCustomerOrderIds(params.customerUtterances);
   const customerPhones = extractCustomerPhoneLast4s(params.customerUtterances);
+  const orderSpokenByCustomer =
+    customerOrderIds.includes(candidateOrderId) || candidateOrderId === params.rememberedOrderId;
 
-  if (
-    !customerOrderIds.includes(parsedOrder.orderId) ||
-    !customerPhones.includes(parsedPhone.digits)
-  ) {
+  if (!orderSpokenByCustomer || !customerPhones.includes(parsedPhone.digits)) {
     return {
       ok: false,
       verified: false,
       code: 'CUSTOMER_MUST_PROVIDE',
-      message:
-        'Ask the customer directly for their order ID and the last 4 digits of their phone number before checking.',
+      message: orderSpokenByCustomer
+        ? `Order ID ${candidateOrderId} is noted, but phone digits are still needed. Ask ONLY for the last 4 digits of their phone number.`
+        : 'Ask the customer directly for their order ID and the last 4 digits of their phone number before checking.',
       countAsFailedAttempt: false,
     };
   }
 
   const nowMs = params.nowMs ?? Date.now();
   const order: AuraOrder | null = getEffectiveServerOrder(
-    parsedOrder.orderId,
+    candidateOrderId,
     params.cancelledOrderIds,
     nowMs,
   );
@@ -126,6 +214,9 @@ export function executeGetOrderDetails(params: {
       countAsFailedAttempt: true,
     };
   }
+
+  const returnVerdict = evaluateReturnPolicy(order, nowMs);
+  const damageVerdict = evaluateDamageReportPolicy(order, nowMs);
 
   return {
     ok: true,
@@ -142,10 +233,13 @@ export function executeGetOrderDetails(params: {
       trackingId: order.trackingId,
       notes: order.notes,
       deliveryEstimate: order.deliveryEstimate,
-      returnEligible: isReturnEligible(order, nowMs),
-      damageReportEligible: isDamageReportEligible(order, nowMs),
+      returnEligible: returnVerdict.eligible,
+      damageReportEligible: damageVerdict.eligible,
+      returnPolicyRule: returnVerdict.ruleSummary,
+      damagePolicyRule: damageVerdict.ruleSummary,
     },
-    needsReadBack: parsedOrder.needsReadBack || parsedPhone.needsReadBack,
+    needsReadBack:
+      (parsedOrder.orderId ? parsedOrder.needsReadBack : false) || parsedPhone.needsReadBack,
   };
 }
 
@@ -331,6 +425,15 @@ export function containsUnauthorizedCancelledClaim(
     return false;
   }
   return /\bcancell?ed\b|(?:रद्द|कैंसल)\s*(?:कर\s*दिया|हो\s*गया|है)/i.test(reply);
+}
+
+/**
+ * Ensures Aria never claims a return was created/approved/scheduled when no return workflow exists.
+ */
+export function containsUnauthorizedReturnClaim(reply: string): boolean {
+  return /\b(?:have|has\s+been|is|was)\s+(?:created|initiated|scheduled|approved|processed|booked)\s+(?:your\s+|a\s+)?return\b|\breturn\s+(?:has\s+been|is|was)\s+(?:created|initiated|scheduled|approved|processed|booked)\b/i.test(
+    reply,
+  );
 }
 
 export type HandoffReasonCode =

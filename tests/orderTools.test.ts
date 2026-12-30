@@ -1,15 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { getServerSeedOrder } from '../shared/orders.ts';
 import {
   MAX_FAILED_VERIFICATION_ATTEMPTS,
   UNIFORM_VERIFICATION_ERROR,
   VERIFICATION_LOCKED_ERROR,
   classifyConfirmationResponse,
   containsUnauthorizedCancelledClaim,
+  containsUnauthorizedReturnClaim,
+  evaluateDamageReportPolicy,
+  evaluateReturnPolicy,
+  evaluateShippingFee,
   executeCancelOrder,
   executeGetOrderDetails,
   executeTransferToHuman,
   getEffectiveServerOrder,
+  isCodEligible,
 } from '../shared/orderTools.ts';
 
 const FIXED_NOW = Date.UTC(2026, 11, 30, 8, 0, 0);
@@ -248,4 +254,52 @@ test('executeTransferToHuman works unverified with zero PII and builds verified 
   assert.strictEqual(damagedPast48.handoff.reasonCode, 'DAMAGED_PAST_48H');
   assert.match(damagedPast48.reply, /48 hours/i);
   assert.match(damagedPast48.reply, /cannot promise a replacement/i);
+});
+
+test('Shipping ₹499 threshold, COD ₹2,500 limit, return/damage rules, and MISSING_PHONE_ONLY work in code', () => {
+  // Boundaries: ₹499 shipping & ₹2,500 COD
+  assert.strictEqual(evaluateShippingFee(498), 50);
+  assert.strictEqual(evaluateShippingFee(499), 0);
+  assert.strictEqual(isCodEligible(2500), true);
+  assert.strictEqual(isCodEligible(2501), false);
+
+  // Return verdict asks unopened/unused, never says created, offers human
+  const ord104 = getServerSeedOrder('ORD-104', FIXED_NOW)!;
+  const ret104 = evaluateReturnPolicy(ord104, FIXED_NOW);
+  assert.strictEqual(ret104.eligible, true);
+  assert.match(ret104.ruleSummary, /unopened and unused/i);
+  assert.match(ret104.ruleSummary, /NEVER say a return was created/i);
+  assert.match(ret104.ruleSummary, /transfer_to_human/i);
+
+  // Damage past 48h states rule, promises no replacement, offers transfer
+  const dmg104 = evaluateDamageReportPolicy(ord104, FIXED_NOW);
+  assert.strictEqual(dmg104.eligible, false);
+  assert.match(dmg104.ruleSummary, /48-hour/i);
+  assert.match(dmg104.ruleSummary, /promise NO replacement/i);
+  assert.match(dmg104.ruleSummary, /transfer_to_human/i);
+
+  // Damage within 48h mentions photos and transfer
+  const ord106 = getServerSeedOrder('ORD-106', FIXED_NOW)!;
+  const dmg106 = evaluateDamageReportPolicy(ord106, FIXED_NOW);
+  assert.strictEqual(dmg106.eligible, true);
+  assert.match(dmg106.ruleSummary, /photos/i);
+  assert.match(dmg106.ruleSummary, /transfer_to_human/i);
+
+  // Remembered order ID asks only for phone digits (MISSING_PHONE_ONLY)
+  const phoneOnlyMissing = executeGetOrderDetails({
+    rawOrderId: '',
+    rawPhoneLast4: '',
+    customerUtterances: ['Order 103'],
+    failedAttempts: 0,
+    rememberedOrderId: 'ORD-103',
+    nowMs: FIXED_NOW,
+  });
+  assert.strictEqual(phoneOnlyMissing.ok, false);
+  if (!phoneOnlyMissing.ok) {
+    assert.strictEqual(phoneOnlyMissing.code, 'MISSING_PHONE_ONLY');
+    assert.match(phoneOnlyMissing.message, /do NOT ask for their order ID again/i);
+  }
+
+  assert.strictEqual(containsUnauthorizedReturnClaim('I have created your return for ORD-104.'), true);
+  assert.strictEqual(containsUnauthorizedReturnClaim('Is the item unopened and unused?'), false);
 });

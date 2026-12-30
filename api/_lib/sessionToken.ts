@@ -5,6 +5,7 @@ export const SESSION_TTL_MS = 15 * 60 * 1000; // 15 minutes per call
 export interface SessionState {
   callSessionId: string;
   verifiedOrderId: string | null; // Strictly one verified order at a time
+  rememberedOrderId: string | null; // Unverified caller-mentioned candidate order ID only
   failedAttempts: number;
   pendingCancelOrderId: string | null;
   cancelledOrderIds: string[];
@@ -14,6 +15,7 @@ export interface SessionState {
 export type SignSessionInput = {
   callSessionId: string;
   verifiedOrderId: string | null;
+  rememberedOrderId?: string | null;
   failedAttempts: number;
   pendingCancelOrderId?: string | null;
   cancelledOrderIds?: readonly string[];
@@ -38,6 +40,7 @@ export function signSessionToken(
   const payload: SessionState = {
     callSessionId: state.callSessionId,
     verifiedOrderId: state.verifiedOrderId,
+    rememberedOrderId: state.rememberedOrderId ?? null,
     failedAttempts: Math.max(0, Math.floor(state.failedAttempts)),
     pendingCancelOrderId: state.pendingCancelOrderId ?? null,
     cancelledOrderIds: [...new Set((state.cancelledOrderIds ?? []).map((id) => id.trim().toUpperCase()).filter(Boolean))],
@@ -93,6 +96,9 @@ export function verifySessionToken(
     nowMs > obj.exp ||
     typeof obj.failedAttempts !== 'number' ||
     (obj.verifiedOrderId !== null && typeof obj.verifiedOrderId !== 'string') ||
+    (obj.rememberedOrderId !== undefined &&
+      obj.rememberedOrderId !== null &&
+      typeof obj.rememberedOrderId !== 'string') ||
     (obj.pendingCancelOrderId !== undefined &&
       obj.pendingCancelOrderId !== null &&
       typeof obj.pendingCancelOrderId !== 'string') ||
@@ -106,6 +112,8 @@ export function verifySessionToken(
   return {
     callSessionId: obj.callSessionId,
     verifiedOrderId: obj.verifiedOrderId,
+    rememberedOrderId:
+      typeof obj.rememberedOrderId === 'string' ? obj.rememberedOrderId : null,
     failedAttempts: Math.max(0, Math.floor(obj.failedAttempts)),
     pendingCancelOrderId:
       typeof obj.pendingCancelOrderId === 'string' ? obj.pendingCancelOrderId : null,

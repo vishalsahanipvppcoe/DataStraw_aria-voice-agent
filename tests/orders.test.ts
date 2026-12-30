@@ -91,6 +91,17 @@ test('ORD-106: damage report is eligible (delivered yesterday, within 48 hours)'
   assert.strictEqual(isReturnEligible(ord106, FIXED_NOW), true);
 });
 
+test('Exact 7-day return and 48-hour damage boundaries are enforced in code', () => {
+  const ord106 = getServerSeedOrder('ORD-106', FIXED_NOW)!;
+  const exact48hNow = ord106.deliveredAtMs! + 48 * HOUR_MS;
+  assert.strictEqual(isDamageReportEligible(ord106, exact48hNow), true);
+  assert.strictEqual(isDamageReportEligible(ord106, exact48hNow + 1), false);
+
+  const exact7dNow = ord106.deliveredAtMs! + 7 * DAY_MS;
+  assert.strictEqual(isReturnEligible(ord106, exact7dNow), true);
+  assert.strictEqual(isReturnEligible(ord106, exact7dNow + 1), false);
+});
+
 test('ORD-103 displays 3–5 business days estimate and has no invented exact delivery date', () => {
   const ord103 = getServerSeedOrder('ORD-103', FIXED_NOW)!;
   assert.strictEqual(ord103.status, 'Processing');

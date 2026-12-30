@@ -52,6 +52,7 @@ test('Session token uses derived key, expires cleanly, and rejects tampering or 
   assert.deepStrictEqual(valid, {
     callSessionId: 'call-1',
     verifiedOrderId: 'ORD-103',
+    rememberedOrderId: null,
     failedAttempts: 1,
     pendingCancelOrderId: null,
     cancelledOrderIds: [],
@@ -654,4 +655,91 @@ test('transfer_to_human works without verification showing Unverified caller and
     assert.strictEqual(verifiedTransfer.body.handoff?.reasonCode, 'DAMAGED_PRODUCT');
     assert.match(verifiedTransfer.body.handoff?.summary ?? '', /ORD-106/);
   }
+});
+
+test('Remembered order ID never verifies, is replaced by a newly spoken ID, and return-created claims are blocked', async () => {
+  // Turn 1: Caller mentions ORD-103 without phone digits -> saved as unverified candidate only
+  const turn1 = await handleChatRequest({
+    rawBody: {
+      message: 'Where is my order 103?',
+      history: [],
+      callSessionId: 'call-remember',
+    },
+    apiKey: 'test-key',
+    fetchImpl: async () =>
+      Response.json({
+        candidates: [{ content: { parts: [{ text: 'Please share the last 4 digits of your phone number.' }] } }],
+      }),
+  });
+  assert.strictEqual(turn1.httpStatus, 200);
+  if (!turn1.body.ok) return;
+  assert.strictEqual(turn1.body.verifiedOrderId, null);
+  const state1 = verifySessionToken(turn1.body.sessionToken, 'call-remember', 'test-key');
+  assert.strictEqual(state1?.rememberedOrderId, 'ORD-103');
+  assert.strictEqual(state1?.verifiedOrderId, null);
+
+  // Turn 2: Caller mentions ORD-104 instead -> newly spoken ID replaces rememberedOrderId and still is NOT verified
+  const turn2 = await handleChatRequest({
+    rawBody: {
+      message: 'Actually check order 104 instead',
+      history: [{ role: 'user', text: 'Where is my order 103?' }],
+      callSessionId: 'call-remember',
+      sessionToken: turn1.body.sessionToken,
+    },
+    apiKey: 'test-key',
+    fetchImpl: async () =>
+      Response.json({
+        candidates: [{ content: { parts: [{ text: 'Please share the last 4 digits of your phone number for ORD-104.' }] } }],
+      }),
+  });
+  assert.strictEqual(turn2.httpStatus, 200);
+  if (!turn2.body.ok) return;
+  assert.strictEqual(turn2.body.verifiedOrderId, null);
+  const state2 = verifySessionToken(turn2.body.sessionToken, 'call-remember', 'test-key');
+  assert.strictEqual(state2?.rememberedOrderId, 'ORD-104');
+
+  // Turn 3: Caller supplies ONLY "5602"; even if model leaves order_id blank, server uses remembered ORD-104 and verifies cleanly
+  let modelCallCount = 0;
+  const turn3 = await handleChatRequest({
+    rawBody: {
+      message: '5602',
+      history: [
+        { role: 'user', text: 'Where is my order 103?' },
+        { role: 'user', text: 'Actually check order 104 instead' },
+      ],
+      callSessionId: 'call-remember',
+      sessionToken: turn2.body.sessionToken,
+    },
+    apiKey: 'test-key',
+    fetchImpl: async () => {
+      modelCallCount += 1;
+      if (modelCallCount === 1) {
+        return Response.json({
+          candidates: [
+            {
+              content: {
+                role: 'model',
+                parts: [{ functionCall: { name: 'get_order_details', args: { order_id: '', phone_last4: '5602' } } }],
+              },
+            },
+          ],
+        });
+      }
+      // Also test unauthorized "return created" claim blocker on secondTurn
+      return Response.json({
+        candidates: [
+          {
+            content: {
+              parts: [{ text: 'I have created your return for ORD-104!' }],
+            },
+          },
+        ],
+      });
+    },
+  });
+  assert.strictEqual(turn3.httpStatus, 200);
+  if (!turn3.body.ok) return;
+  assert.strictEqual(turn3.body.verifiedOrderId, 'ORD-104');
+  assert.match(turn3.body.reply, /unopened and unused/i);
+  assert.ok(!/created your return/i.test(turn3.body.reply));
 });
