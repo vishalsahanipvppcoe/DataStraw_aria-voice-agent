@@ -140,6 +140,7 @@ export function CallPanel({
   const [textSessionActive, setTextSessionActive] = useState(false);
 
   const controllerRef = useRef<VoiceConversationController | null>(null);
+  const autoEndRef = useRef<() => void>(() => undefined);
 
   const approvedFemaleVoices = useMemo(() => getApprovedFemaleVoices(voices), [voices]);
 
@@ -295,6 +296,9 @@ export function CallPanel({
         setOrderState({ orders: saved.orders, storageWarning: saved.storageWarning });
       },
       getVoiceSettings: () => voiceSettingsRef.current,
+      onAutoEndCall: () => {
+        autoEndRef.current();
+      },
     });
 
     supervisorRef.current = supervisor;
@@ -420,6 +424,10 @@ export function CallPanel({
       setSnapshot(next);
     });
   }, [coordinator, onCallRecordsChange]);
+
+  useEffect(() => {
+    autoEndRef.current = handleEndCall;
+  }, [handleEndCall]);
 
   const handleSendTypedMessage = useCallback(() => {
     const trimmed = draftText.trim();

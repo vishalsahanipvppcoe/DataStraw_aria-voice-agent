@@ -9,6 +9,8 @@ import {
   getConnectionErrorSpeech,
   getGreetingText,
   getHandoffReplyText,
+  getSilenceCheckInText,
+  getSilenceGoodbyeText,
   resolveReplyLanguage,
 } from '../shared/localizedReplies.ts';
 import {
@@ -67,6 +69,8 @@ test('All fixed server and client replies have natural English, Hindi, and Hingl
     assert.match(getCancelDeclinedText('ORD-103', ord103.item, lang), /ORD-103/);
     assert.match(getCannotCancelText(ord101, lang), /ORD-101/);
     assert.ok(getHandoffReplyText({ verified: false, reasonCode: 'CUSTOMER_REQUESTED_HUMAN', language: lang }).length > 10);
+    assert.ok(getSilenceCheckInText(lang).length > 10);
+    assert.ok(getSilenceGoodbyeText(lang).length > 10);
   }
 
   // Hindi variants use Devanagari

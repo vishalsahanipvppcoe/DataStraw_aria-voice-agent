@@ -1386,3 +1386,136 @@ test('VoiceConversationController.sendTypedMessage works before Start Call (text
   }
   controller.endSession();
 });
+
+test('Task 2.6 silence timer runs only while Listening, ignores no-speech mic restarts, speaks one check-in then ends politely saving once', async () => {
+  let latestHandlers: {
+    onStart: () => void;
+    onError: (code: string) => void;
+    onEnd: () => void;
+    onInterimTranscript: (t: string) => void;
+    onFinalTranscript: (t: string) => void;
+  } | null = null;
+  let micPausedError: string | null = null;
+  let autoEndCallCount = 0;
+  let holdTtsEnd: (() => void) | null = null;
+  const spokenTexts: string[] = [];
+  const savedCallIds: string[] = [];
+
+  const supervisor = new RecognitionSupervisor({
+    restartDelayMs: 2,
+    settleMs: 10,
+    createRecognition: (h) => {
+      latestHandlers = h;
+      return {
+        start: () => h.onStart(),
+        stop: () => h.onEnd(),
+        abort: () => undefined,
+      };
+    },
+    onListeningChange: () => undefined,
+    onFinalTranscript: (text, speechEndAt) => {
+      void controller.handleFinalTranscript(text, speechEndAt);
+    },
+    onInterimTranscript: () => undefined,
+    onMicStatus: (msg, isFatal) => {
+      if (isFatal) {
+        micPausedError = msg;
+      }
+    },
+  });
+
+  const controller = new VoiceConversationController({
+    supervisor,
+    resumeDelayMs: 5,
+    silenceCheckInMs: 140,
+    silenceHangupMs: 140,
+    getTtsDriverForText: () => ({
+      rate: 1.1,
+      warning: null,
+      driver: {
+        speakChunk: (text, handlers) => {
+          spokenTexts.push(text);
+          handlers.onStart();
+          if (text.includes('Shipping info')) {
+            holdTtsEnd = handlers.onEnd;
+          } else {
+            handlers.onEnd();
+          }
+        },
+        cancel: () => undefined,
+      },
+    }),
+    fetchImpl: async () => {
+      // Slow Thinking turn longer than 140ms silenceCheckInMs
+      await new Promise((r) => setTimeout(r, 170));
+      return Response.json({
+        ok: true,
+        reply: 'Shipping info takes 3 to 5 business days.',
+        model: 'gemini-3.1-flash-lite',
+        fallbackUsed: false,
+        serverLatencyMs: 170,
+      });
+    },
+    onStatusChange: () => undefined,
+    onMessagesChange: () => undefined,
+    onError: () => undefined,
+    onWarning: () => undefined,
+    onLatencyUpdate: () => undefined,
+    onAutoEndCall: () => {
+      autoEndCallCount += 1;
+      if (controller.isActive()) {
+        savedCallIds.push(`CALL-${savedCallIds.length + 1}`);
+        controller.endSession();
+      }
+    },
+  });
+
+  // 1) Long Thinking (>170ms) and long Speaking (>170ms) MUST NOT trigger silence check-in
+  controller.startSession();
+  await new Promise((r) => setTimeout(r, 15));
+  const turnPromise = controller.handleFinalTranscript('Shipping?', 100);
+  await new Promise((r) => setTimeout(r, 185));
+  await turnPromise;
+  // Still Speaking (held > 170ms) -> zero silence check-in fired
+  await new Promise((r) => setTimeout(r, 170));
+  assert.strictEqual(spokenTexts.some((t) => /still there/i.test(t)), false);
+  (holdTtsEnd as (() => void) | null)?.();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // 2) Routine Chrome no-speech mic restarts (>5 restarts!) must NOT reset silence timer or pause mic
+  for (let i = 0; i < 6; i += 1) {
+    latestHandlers!.onError('no-speech');
+    latestHandlers!.onEnd();
+    await new Promise((r) => setTimeout(r, 18));
+  }
+  assert.strictEqual(micPausedError, null);
+  assert.strictEqual(supervisor.isRecognitionRunning(), true);
+
+  // Check-in fires right around the original 140ms mark (already ~108ms elapsed during restarts -> wait 70ms)
+  await new Promise((r) => setTimeout(r, 70));
+  const checkInCountAfterFirstSilence = spokenTexts.filter((t) => /still there/i.test(t)).length;
+  assert.strictEqual(checkInCountAfterFirstSilence, 1);
+  assert.strictEqual(autoEndCallCount, 0);
+
+  // Customer speech resets check-in cycle cleanly (no hangup)
+  latestHandlers!.onInterimTranscript('Wait I have a question');
+  await new Promise((r) => setTimeout(r, 80));
+  assert.strictEqual(autoEndCallCount, 0);
+
+  // End manually and confirm fresh session auto-ends after 2 silences & saves strictly once
+  controller.endSession();
+
+  spokenTexts.length = 0;
+  autoEndCallCount = 0;
+  savedCallIds.length = 0;
+
+  controller.startSession();
+  await new Promise((r) => setTimeout(r, 380));
+
+  assert.strictEqual(spokenTexts.filter((t) => /still there/i.test(t)).length, 1);
+  assert.strictEqual(spokenTexts.filter((t) => /stepped away/i.test(t)).length, 1);
+  assert.strictEqual(autoEndCallCount, 1);
+  assert.strictEqual(savedCallIds.length, 1);
+  assert.strictEqual(controller.isActive(), false);
+  assert.strictEqual(controller.exportCallSnapshot().endedBySilence, true);
+});

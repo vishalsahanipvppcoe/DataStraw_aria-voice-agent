@@ -161,6 +161,11 @@ export function buildStructuredCallRecord(params: {
   } else if (resolution_status === 'FAILED') {
     const lastErr = errorEvents[errorEvents.length - 1]?.error ?? 'AI service error.';
     call_summary = `Call encountered an unhandled error: ${lastErr}`;
+  } else if (source.endedBySilence) {
+    call_summary =
+      customerMessages.length === 0
+        ? 'Caller remained silent; Aria checked in once and ended the call politely.'
+        : 'Caller stopped responding; Aria checked in once and ended the call politely.';
   } else if (customerMessages.length === 0) {
     call_summary = 'Caller ended the call before speaking.';
   } else {

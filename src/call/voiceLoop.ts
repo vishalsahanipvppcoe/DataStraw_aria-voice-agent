@@ -13,6 +13,8 @@ import {
 import {
   getConnectionErrorSpeech,
   getGreetingText,
+  getSilenceCheckInText,
+  getSilenceGoodbyeText,
   resolveReplyLanguage,
   type SupportedReplyLanguage,
 } from '../../shared/localizedReplies.ts';
@@ -28,6 +30,9 @@ export const MAX_CLIENT_HISTORY_TURNS = 10;
 export const POST_TTS_RESUME_DELAY_MS = 300;
 export const UTTERANCE_SETTLE_MS = 700;
 export const UTTERANCE_MAX_WAIT_MS = 6000;
+export const SILENCE_CHECKIN_MS = 10000;
+export const SILENCE_HANGUP_MS = 10000;
+export const SILENCE_RESTART_CAP = 15;
 export const DEFAULT_STT_LANG = 'en-IN';
 
 export interface ChatTurnPayload {
@@ -73,6 +78,7 @@ export interface CallRecordSnapshotSource {
   handoff: HumanHandoffRecord | null;
   language: SupportedReplyLanguage;
   voiceSettings: VoiceSettings;
+  endedBySilence?: boolean;
 }
 
 export interface ChatApiFailure {
@@ -400,6 +406,7 @@ export interface RecognitionSupervisorCallbacks {
   onFinalTranscript: (transcript: string, speechEndAt: number | null) => void;
   onInterimTranscript: (transcript: string) => void;
   onBargeIn?: (transcript: string) => void;
+  onSpeechActivity?: () => void;
   onMicStatus: (statusMessage: string | null, isFatalError: boolean) => void;
   restartDelayMs?: number;
   maxRestarts?: number;
@@ -427,6 +434,7 @@ export class RecognitionSupervisor {
   private postTtsEchoGuardText = '';
   private postTtsEchoUntilMs = 0;
   private bargeInHandler: ((transcript: string) => void) | null = null;
+  private speechActivityHandler: (() => void) | null = null;
   private instance: RecognitionInstanceLike | null = null;
   private consecutiveRestarts = 0;
   private lastErrorCode: string | null = null;
@@ -449,6 +457,10 @@ export class RecognitionSupervisor {
 
   setBargeInHandler(handler: ((transcript: string) => void) | null) {
     this.bargeInHandler = handler;
+  }
+
+  setSpeechActivityHandler(handler: (() => void) | null) {
+    this.speechActivityHandler = handler;
   }
 
   getRestartCount(): number {
@@ -772,6 +784,7 @@ export class RecognitionSupervisor {
           this.lastInterimNormalized = normalizedDisplay;
           this.utteranceStartedAt ??= t;
           this.lastSpeechActivityAt = t;
+          (this.speechActivityHandler ?? this.callbacks.onSpeechActivity)?.();
           if (this.pendingFinalParts.length > 0) {
             this.scheduleSettleTimer();
           }
@@ -817,6 +830,7 @@ export class RecognitionSupervisor {
         this.consecutiveRestarts = 0;
         this.lastErrorCode = null;
         this.callbacks.onMicStatus(null, false);
+        (this.speechActivityHandler ?? this.callbacks.onSpeechActivity)?.();
 
         this.utteranceStartedAt ??= t;
         // Keep earlier changed-interim timestamp if present so we don't under-report post-speech STT delay.
@@ -896,11 +910,15 @@ export class RecognitionSupervisor {
           return;
         }
 
+        const effectiveMaxRestarts =
+          this.callbacks.maxRestarts ??
+          (this.lastErrorCode === 'no-speech' ? SILENCE_RESTART_CAP : undefined);
+
         const decision = decideAutoRestart({
           userActive: true,
           lastErrorCode: this.lastErrorCode,
           consecutiveRestarts: this.consecutiveRestarts,
-          maxRestarts: this.callbacks.maxRestarts,
+          maxRestarts: effectiveMaxRestarts,
         });
 
         if (decision.shouldRestart) {
@@ -963,6 +981,9 @@ export interface VoiceConversationCallbacks {
   fetchImpl?: typeof fetch;
   chatTimeoutMs?: number;
   resumeDelayMs?: number;
+  silenceCheckInMs?: number;
+  silenceHangupMs?: number;
+  onAutoEndCall?: () => void;
   nowMs?: () => number;
   onStatusChange: (status: 'Listening' | 'Thinking' | 'Speaking' | 'Resuming mic' | 'Idle') => void;
   onMessagesChange: (messages: ConversationMessage[]) => void;
@@ -1001,6 +1022,11 @@ export class VoiceConversationController {
   private activePreviewTts: { cancel: () => void } | null = null;
   private previewing = false;
   private resumeTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+  private silenceTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+  private silenceCheckInSent = false;
+  private autoEndingCall = false;
+  private autoEndNotified = false;
+  private endedBySilence = false;
   private processingTurn = false;
   private callSessionId = '';
   private sessionToken: string | null = null;
@@ -1017,6 +1043,105 @@ export class VoiceConversationController {
     this.cb.supervisor.setBargeInHandler(() => {
       this.handleBargeIn();
     });
+    this.cb.supervisor.setSpeechActivityHandler(() => {
+      this.handleCustomerSpeechActivity();
+    });
+  }
+
+  private clearSilenceTimer() {
+    if (this.silenceTimer !== null) {
+      globalThis.clearTimeout(this.silenceTimer);
+      this.silenceTimer = null;
+    }
+  }
+
+  private armSilenceTimerIfListening() {
+    this.clearSilenceTimer();
+    if (
+      !this.active ||
+      !this.voiceEnabled ||
+      this.processingTurn ||
+      this.activeTts !== null ||
+      this.previewing ||
+      this.autoEndingCall
+    ) {
+      return;
+    }
+
+    const myGen = this.generation;
+    const delayMs = this.silenceCheckInSent
+      ? (this.cb.silenceHangupMs ?? SILENCE_HANGUP_MS)
+      : (this.cb.silenceCheckInMs ?? SILENCE_CHECKIN_MS);
+
+    this.silenceTimer = globalThis.setTimeout(() => {
+      this.silenceTimer = null;
+      this.handleSilenceTimeout(myGen);
+    }, delayMs);
+  }
+
+  private handleCustomerSpeechActivity() {
+    if (!this.active || !this.voiceEnabled || this.autoEndingCall) {
+      return;
+    }
+    this.silenceCheckInSent = false;
+    if (!this.processingTurn && !this.activeTts && !this.previewing) {
+      this.armSilenceTimerIfListening();
+    } else {
+      this.clearSilenceTimer();
+    }
+  }
+
+  private notifyAutoEndOnce(myGen: number) {
+    if (this.autoEndNotified || !this.active || this.generation !== myGen) {
+      return;
+    }
+    this.autoEndNotified = true;
+    this.clearSilenceTimer();
+    if (this.cb.onAutoEndCall) {
+      this.cb.onAutoEndCall();
+    } else {
+      this.endSession();
+    }
+  }
+
+  private handleSilenceTimeout(myGen: number) {
+    if (
+      !this.active ||
+      this.generation !== myGen ||
+      !this.voiceEnabled ||
+      this.processingTurn ||
+      this.activeTts !== null ||
+      this.previewing ||
+      this.autoEndingCall
+    ) {
+      return;
+    }
+
+    const liveSettings = this.cb.getVoiceSettings?.() ?? DEFAULT_VOICE_SETTINGS;
+    const promptLanguage =
+      liveSettings.language !== 'Auto-detect' ? liveSettings.language : this.detectedLanguage;
+
+    if (!this.silenceCheckInSent) {
+      this.silenceCheckInSent = true;
+      const checkInText = getSilenceCheckInText(promptLanguage);
+      this.addMessage('aria', checkInText, { kind: 'reply' });
+      this.history = capConversationHistory(
+        [...this.history, { role: 'model', text: checkInText }],
+        MAX_CLIENT_HISTORY_TURNS,
+      );
+      this.speakReply(myGen, checkInText, null, null);
+      return;
+    }
+
+    this.autoEndingCall = true;
+    this.endedBySilence = true;
+    const goodbyeText = getSilenceGoodbyeText(promptLanguage);
+    this.addMessage('aria', goodbyeText, { kind: 'reply' });
+    this.history = capConversationHistory(
+      [...this.history, { role: 'model', text: goodbyeText }],
+      MAX_CLIENT_HISTORY_TURNS,
+    );
+    this.speakReply(myGen, goodbyeText, null, null, { endCallOnComplete: true });
   }
 
   /**
@@ -1028,6 +1153,8 @@ export class VoiceConversationController {
       return;
     }
     this.processingTurn = false;
+    this.autoEndingCall = false;
+    this.silenceCheckInSent = false;
     if (this.resumeTimer !== null) {
       globalThis.clearTimeout(this.resumeTimer);
       this.resumeTimer = null;
@@ -1037,6 +1164,7 @@ export class VoiceConversationController {
       this.activeTts = null;
     }
     this.cb.onStatusChange('Listening');
+    this.armSilenceTimerIfListening();
   }
 
   isActive(): boolean {
@@ -1093,6 +1221,7 @@ export class VoiceConversationController {
 
     const myGen = this.generation;
     const wasVoiceCallActive = this.active && this.voiceEnabled;
+    this.clearSilenceTimer();
     if (wasVoiceCallActive) {
       this.cb.supervisor.pauseForTts();
       this.cb.onStatusChange('Speaking');
@@ -1162,6 +1291,7 @@ export class VoiceConversationController {
       handoff: this.handoff,
       language: this.detectedLanguage,
       voiceSettings: liveSettings,
+      endedBySilence: this.endedBySilence,
     };
   }
 
@@ -1185,6 +1315,11 @@ export class VoiceConversationController {
     this.history = [];
     this.messages = [];
     this.processingTurn = false;
+    this.silenceCheckInSent = false;
+    this.autoEndingCall = false;
+    this.autoEndNotified = false;
+    this.endedBySilence = false;
+    this.clearSilenceTimer();
     this.callSessionId =
       globalThis.crypto?.randomUUID?.() ??
       `call-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -1231,12 +1366,14 @@ export class VoiceConversationController {
         this.activeTts = null;
       }
       this.processingTurn = false;
+      this.silenceCheckInSent = false;
       if (this.voiceEnabled) {
         this.cb.supervisor.setThinking(false);
         if (this.cb.supervisor.isSpeakingForBargeIn()) {
           this.cb.supervisor.finishSpeakingNormally('');
         }
         this.cb.onStatusChange('Listening');
+        this.armSilenceTimerIfListening();
       } else {
         this.cb.onStatusChange('Idle');
       }
@@ -1252,6 +1389,8 @@ export class VoiceConversationController {
     const lastWordsAt = speechEndAt ?? nowFn();
 
     this.processingTurn = true;
+    this.silenceCheckInSent = false;
+    this.clearSilenceTimer();
     this.cb.onError(null);
     if (this.voiceEnabled) {
       this.cb.supervisor.setThinking(true);
@@ -1330,6 +1469,7 @@ export class VoiceConversationController {
       if (this.cb.supervisor.isRecognitionRunning()) {
         this.cb.supervisor.setThinking(false);
         this.cb.onStatusChange('Listening');
+        this.armSilenceTimerIfListening();
       } else {
         this.scheduleResume(myGen);
       }
@@ -1398,6 +1538,9 @@ export class VoiceConversationController {
     this.active = false;
     this.generation += 1;
     this.processingTurn = false;
+    this.silenceCheckInSent = false;
+    this.autoEndingCall = false;
+    this.clearSilenceTimer();
     this.sessionToken = null;
     this.callSessionId = '';
     this.verifiedOrderId = null;
@@ -1465,12 +1608,14 @@ export class VoiceConversationController {
     text: string,
     lastWordsAt: number | null,
     serverMeta: { model: string; serverLatencyMs: number; modelCalls?: number } | null,
+    options?: { endCallOnComplete?: boolean },
   ) {
     if (!this.active || this.generation !== myGen) {
       this.processingTurn = false;
       return;
     }
 
+    this.clearSilenceTimer();
     const nowFn = this.cb.nowMs ?? (() => performance.now());
     const ttsPlan = this.cb.getTtsDriverForText(text);
 
@@ -1507,7 +1652,11 @@ export class VoiceConversationController {
     if (!ttsPlan.driver) {
       this.cb.supervisor.setThinking(false);
       this.processingTurn = false;
-      this.scheduleResume(myGen);
+      if (options?.endCallOnComplete) {
+        this.notifyAutoEndOnce(myGen);
+      } else {
+        this.scheduleResume(myGen);
+      }
       return;
     }
 
@@ -1551,8 +1700,13 @@ export class VoiceConversationController {
         }
         this.cb.supervisor.finishSpeakingNormally(text);
         this.processingTurn = false;
+        if (options?.endCallOnComplete) {
+          this.notifyAutoEndOnce(myGen);
+          return;
+        }
         if (this.cb.supervisor.isRecognitionRunning()) {
           this.cb.onStatusChange('Listening');
+          this.armSilenceTimerIfListening();
         } else {
           this.scheduleResume(myGen);
         }
@@ -1576,6 +1730,10 @@ export class VoiceConversationController {
         return;
       }
       this.cb.supervisor.resumeAfterTts();
+      if (this.cb.supervisor.isRecognitionRunning()) {
+        this.cb.onStatusChange('Listening');
+      }
+      this.armSilenceTimerIfListening();
     }, delay);
   }
 }

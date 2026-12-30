@@ -320,3 +320,25 @@ export function getServerChatErrorText(
       return "Aria couldn't reach the AI service just now. Please try speaking again.";
   }
 }
+
+export function getSilenceCheckInText(language: VoiceLanguageSetting): string {
+  switch (language) {
+    case 'Hindi':
+      return 'क्या आप अभी भी कॉल पर हैं? मैं आपके ऑरा स्किनकेयर ऑर्डर में कैसे मदद कर सकती हूँ?';
+    case 'Hinglish':
+      return 'Kya aap abhi bhi call par hain? Main aapke Aura Skincare order mein kaise madad kar sakti hoon?';
+    default:
+      return 'Are you still there? How can I help with your Aura Skincare order?';
+  }
+}
+
+export function getSilenceGoodbyeText(language: VoiceLanguageSetting): string {
+  switch (language) {
+    case 'Hindi':
+      return 'लगता है आप अभी व्यस्त हैं, इसलिए मैं यह कॉल समाप्त कर रही हूँ। ज़रूरत पड़ने पर कृपया दोबारा कॉल करें। नमस्ते!';
+    case 'Hinglish':
+      return 'Lagta hai aap abhi busy hain, isliye main call yahin end kar rahi hoon. Zaroorat hone par dobara call kijiyega. Take care!';
+    default:
+      return 'It seems you stepped away, so I will end the call now. Feel free to call back anytime. Take care!';
+  }
+}
