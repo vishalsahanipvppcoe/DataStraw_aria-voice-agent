@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {
   BROWSER_CHAT_TIMEOUT_MS,
   RecognitionSupervisor,
+  UTTERANCE_MAX_WAIT_MS,
+  UTTERANCE_SETTLE_MS,
   VoiceConversationController,
   capConversationHistory,
   requestChatReply,
@@ -122,7 +124,7 @@ test('speakWithWatchdog recovers and finishes when Chrome onend never fires', as
 test('RecognitionSupervisor ignores intentional TTS pauses in restart cap and resets on speech', async () => {
   let latestHandlers: {
     onStart: () => void;
-    onFinalTranscript: (text: string, endAt: number | null) => void;
+    onFinalTranscript: (transcript: string) => void;
     onError: (code: string) => void;
     onEnd: () => void;
   } | null = null;
@@ -131,6 +133,7 @@ test('RecognitionSupervisor ignores intentional TTS pauses in restart cap and re
   const supervisor = new RecognitionSupervisor({
     restartDelayMs: 5,
     maxRestarts: 2,
+    settleMs: 500,
     createRecognition: (h) => {
       latestHandlers = h;
       const inst: RecognitionInstanceLike = {
@@ -162,7 +165,7 @@ test('RecognitionSupervisor ignores intentional TTS pauses in restart cap and re
   await new Promise((r) => setTimeout(r, 15));
 
   // Successful speech resets restart count back to 0
-  latestHandlers!.onFinalTranscript('Hello Aria', null);
+  latestHandlers!.onFinalTranscript('Hello Aria');
   assert.strictEqual(supervisor.getRestartCount(), 0);
 
   // Exceeding cap (2) sets a clear error message
@@ -316,7 +319,11 @@ test('After a failed /api/chat reply, call remains active and resumes Listening 
       stop: () => h.onEnd(),
       abort: () => undefined,
     }),
-    onListeningChange: () => undefined,
+    onListeningChange: (listening) => {
+      if (listening) {
+        currentStatus = 'Listening';
+      }
+    },
     onFinalTranscript: () => undefined,
     onInterimTranscript: () => undefined,
     onMicStatus: () => undefined,
@@ -382,4 +389,245 @@ test('After a failed /api/chat reply, call remains active and resumes Listening 
   assert.strictEqual(controller.isActive(), true);
   assert.strictEqual(currentStatus, 'Listening');
   controller.endSession();
+});
+
+test('Utterance settle buffer combines paused chunks, ignores duplicate noise, and honors maxWaitMs', async () => {
+  assert.strictEqual(UTTERANCE_SETTLE_MS, 700);
+  assert.strictEqual(UTTERANCE_MAX_WAIT_MS, 6000);
+
+  let latestHandlers: {
+    onStart: () => void;
+    onFinalTranscript: (transcript: string) => void;
+    onInterimTranscript: (transcript: string) => void;
+    onEnd: () => void;
+  } | null = null;
+  const flushed: string[] = [];
+
+  const supervisor = new RecognitionSupervisor({
+    settleMs: 40,
+    maxWaitMs: 95,
+    createRecognition: (h) => {
+      latestHandlers = h;
+      return { start: () => h.onStart(), stop: () => h.onEnd(), abort: () => undefined };
+    },
+    onListeningChange: () => undefined,
+    onFinalTranscript: (text) => flushed.push(text),
+    onInterimTranscript: () => undefined,
+    onMicStatus: () => undefined,
+  });
+
+  supervisor.startCallListening();
+
+  // Two final chunks separated by 20 ms (< 40 ms settle) combine into one utterance
+  latestHandlers!.onFinalTranscript('What skincare');
+  await new Promise((r) => setTimeout(r, 20));
+  latestHandlers!.onFinalTranscript('brand are you supporting');
+  // Duplicate/empty interim noise must NOT keep resetting the settle timer
+  latestHandlers!.onInterimTranscript('   ');
+  await new Promise((r) => setTimeout(r, 55));
+
+  assert.deepStrictEqual(flushed, ['What skincare brand are you supporting']);
+
+  // Continuous new interim text cannot hang past maxWaitMs (95 ms)
+  latestHandlers!.onFinalTranscript('Check my order');
+  for (let i = 0; i < 6; i++) {
+    await new Promise((r) => setTimeout(r, 20));
+    latestHandlers!.onInterimTranscript(`extra noise word ${i}`);
+  }
+  assert.strictEqual(flushed.length, 2);
+  assert.strictEqual(flushed[1], 'Check my order');
+  supervisor.stopAll();
+});
+
+test('Restart during settle wait preserves buffered words and triggers no duplicate request', async () => {
+  let latestHandlers: {
+    onStart: () => void;
+    onFinalTranscript: (transcript: string) => void;
+    onEnd: () => void;
+  } | null = null;
+  let launchCount = 0;
+  const flushed: string[] = [];
+
+  const supervisor = new RecognitionSupervisor({
+    restartDelayMs: 5,
+    settleMs: 50,
+    maxWaitMs: 500,
+    createRecognition: (h) => {
+      launchCount += 1;
+      latestHandlers = h;
+      return { start: () => h.onStart(), stop: () => h.onEnd(), abort: () => undefined };
+    },
+    onListeningChange: () => undefined,
+    onFinalTranscript: (text) => flushed.push(text),
+    onInterimTranscript: () => undefined,
+    onMicStatus: () => undefined,
+  });
+
+  supervisor.startCallListening();
+  assert.strictEqual(launchCount, 1);
+
+  latestHandlers!.onFinalTranscript('What skincare');
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Recognition unexpectedly ends and restarts while settle timer is counting
+  latestHandlers!.onEnd();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(launchCount, 2);
+
+  // Remaining words arrive on restarted instance
+  latestHandlers!.onFinalTranscript('brand are you supporting');
+  await new Promise((r) => setTimeout(r, 65));
+
+  assert.deepStrictEqual(flushed, ['What skincare brand are you supporting']);
+  supervisor.stopAll();
+});
+
+test('Stale onspeechend never inflates totalLatencyMs and settle wait is included in latency', async () => {
+  let now = 1000;
+  let latestHandlers: {
+    onStart: () => void;
+    onSpeechEnd: () => void;
+    onFinalTranscript: (transcript: string) => void;
+    onInterimTranscript: (transcript: string) => void;
+    onEnd: () => void;
+  } | null = null;
+  const latencies: Array<{ serverLatencyMs: number; totalLatencyMs: number }> = [];
+
+  const supervisor = new RecognitionSupervisor({
+    settleMs: 50,
+    maxWaitMs: 500,
+    nowMs: () => now,
+    createRecognition: (h) => {
+      latestHandlers = h;
+      return { start: () => h.onStart(), stop: () => h.onEnd(), abort: () => undefined };
+    },
+    onListeningChange: () => undefined,
+    onFinalTranscript: (text, speechEndAt) => {
+      void controller.handleFinalTranscript(text, speechEndAt);
+    },
+    onInterimTranscript: () => undefined,
+    onMicStatus: () => undefined,
+  });
+
+  const controller = new VoiceConversationController({
+    supervisor,
+    resumeDelayMs: 5,
+    nowMs: () => now,
+    getTtsDriverForText: () => ({
+      rate: 1.0,
+      warning: null,
+      driver: {
+        speakChunk: (_text, handlers) => {
+          now += 20; // TTS startup time
+          handlers.onStart();
+          handlers.onEnd();
+        },
+        cancel: () => undefined,
+      },
+    }),
+    fetchImpl: async () => {
+      now += 120; // Simulated server round-trip
+      return Response.json({
+        ok: true,
+        reply: 'Aura Skincare!',
+        model: 'gemini-3.1-flash-lite',
+        fallbackUsed: false,
+        serverLatencyMs: 120,
+      });
+    },
+    onStatusChange: () => undefined,
+    onMessagesChange: () => undefined,
+    onError: () => undefined,
+    onWarning: () => undefined,
+    onLatencyUpdate: (info) => {
+      latencies.push({
+        serverLatencyMs: info.serverLatencyMs,
+        totalLatencyMs: info.totalLatencyMs,
+      });
+    },
+  });
+
+  controller.startSession();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Earlier stale speech/sound end during silence 78 seconds ago must be ignored
+  latestHandlers!.onSpeechEnd();
+  now += 78000;
+  latestHandlers!.onEnd();
+  await new Promise((r) => setTimeout(r, 250));
+
+  // Customer actually speaks now at now=79000
+  latestHandlers!.onInterimTranscript('What skincare brand');
+  now += 50; // during settle wait, simulated clock advances by settleMs (50ms)
+  latestHandlers!.onFinalTranscript('What skincare brand');
+  await new Promise((r) => setTimeout(r, 80));
+
+  assert.strictEqual(latencies.length, 1);
+  // Includes settle wait (50) + server (120) + TTS (20) = 190ms, NOT 78,000+ ms!
+  assert.strictEqual(latencies[0].totalLatencyMs, 190);
+  assert.strictEqual(latencies[0].serverLatencyMs, 120);
+  controller.endSession();
+});
+
+test('End Call during settle wait discards buffered speech and never calls /api/chat', async () => {
+  let latestHandlers: {
+    onStart: () => void;
+    onFinalTranscript: (transcript: string) => void;
+    onEnd: () => void;
+  } | null = null;
+  let fetchCalled = false;
+
+  const supervisor = new RecognitionSupervisor({
+    settleMs: 40,
+    createRecognition: (h) => {
+      latestHandlers = h;
+      return { start: () => h.onStart(), stop: () => h.onEnd(), abort: () => undefined };
+    },
+    onListeningChange: () => undefined,
+    onFinalTranscript: (text, speechEndAt) => {
+      void controller.handleFinalTranscript(text, speechEndAt);
+    },
+    onInterimTranscript: () => undefined,
+    onMicStatus: () => undefined,
+  });
+
+  const controller = new VoiceConversationController({
+    supervisor,
+    resumeDelayMs: 5,
+    getTtsDriverForText: () => ({
+      rate: 1.0,
+      warning: null,
+      driver: {
+        speakChunk: (_text, handlers) => {
+          handlers.onStart();
+          handlers.onEnd();
+        },
+        cancel: () => undefined,
+      },
+    }),
+    fetchImpl: async () => {
+      fetchCalled = true;
+      return Response.json({
+        ok: true,
+        reply: 'Should never send',
+        model: 'gemini-3.1-flash-lite',
+        fallbackUsed: false,
+        serverLatencyMs: 50,
+      });
+    },
+    onStatusChange: () => undefined,
+    onMessagesChange: () => undefined,
+    onError: () => undefined,
+    onWarning: () => undefined,
+    onLatencyUpdate: () => undefined,
+  });
+
+  controller.startSession();
+  await new Promise((r) => setTimeout(r, 15));
+
+  latestHandlers!.onFinalTranscript('Hello');
+  controller.endSession();
+  await new Promise((r) => setTimeout(r, 60));
+
+  assert.strictEqual(fetchCalled, false);
 });

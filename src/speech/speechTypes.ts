@@ -31,6 +31,7 @@ export interface BrowserSpeechRecognition {
   maxAlternatives: number;
   onstart: (() => void) | null;
   onspeechend: (() => void) | null;
+  onsoundend: (() => void) | null;
   onresult: ((event: BrowserSpeechRecognitionEvent) => void) | null;
   onerror: ((event: BrowserSpeechErrorEvent) => void) | null;
   onend: (() => void) | null;

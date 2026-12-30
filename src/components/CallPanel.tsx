@@ -8,6 +8,7 @@ import {
 import {
   DEFAULT_STT_LANG,
   RecognitionSupervisor,
+  UTTERANCE_SETTLE_MS,
   VoiceConversationController,
   type ConversationMessage,
   type TtsDriver,
@@ -51,9 +52,9 @@ export function CallPanel() {
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
   const voicesRef = useRef<SpeechSynthesisVoice[]>([]);
 
-  const [turnStatus, setTurnStatus] = useState<'Idle' | 'Listening' | 'Thinking' | 'Speaking'>(
-    'Idle',
-  );
+  const [turnStatus, setTurnStatus] = useState<
+    'Idle' | 'Listening' | 'Thinking' | 'Speaking' | 'Resuming mic'
+  >('Idle');
   const [interimText, setInterimText] = useState('');
   const [messages, setMessages] = useState<ConversationMessage[]>([]);
   const [chatError, setChatError] = useState<string | null>(null);
@@ -100,27 +101,45 @@ export function CallPanel() {
 
         rec.onstart = () => handlers.onStart();
         rec.onspeechend = () => handlers.onSpeechEnd();
+        rec.onsoundend = () => handlers.onSpeechEnd();
         rec.onresult = (event) => {
-          for (let i = event.resultIndex; i < event.results.length; i++) {
+          const interimChunks: string[] = [];
+          const newFinalChunks: string[] = [];
+          for (let i = 0; i < event.results.length; i++) {
             const result = event.results[i];
             const alt = result?.[0];
             if (!result || !alt) {
               continue;
             }
             if (result.isFinal) {
-              handlers.onFinalTranscript(alt.transcript);
+              if (i >= event.resultIndex) {
+                newFinalChunks.push(alt.transcript);
+              }
             } else {
-              handlers.onInterimTranscript(alt.transcript);
+              interimChunks.push(alt.transcript);
             }
           }
+          if (newFinalChunks.length > 0) {
+            handlers.onFinalTranscript(newFinalChunks.join(' '));
+          }
+          handlers.onInterimTranscript(interimChunks.join(' ').trim());
         };
         rec.onerror = (event) => handlers.onError(event.error);
         rec.onend = () => handlers.onEnd();
         return rec;
       },
       onListeningChange: (listening) => {
-        if (listening && controllerRef.current?.isActive()) {
-          setTurnStatus((current) => (current === 'Idle' ? 'Listening' : current));
+        if (!controllerRef.current?.isActive()) {
+          return;
+        }
+        if (listening) {
+          setTurnStatus((current) =>
+            current === 'Idle' || current === 'Resuming mic' || current === 'Listening'
+              ? 'Listening'
+              : current,
+          );
+        } else {
+          setTurnStatus((current) => (current === 'Listening' ? 'Resuming mic' : current));
         }
       },
       onInterimTranscript: (text) => {
@@ -363,7 +382,8 @@ export function CallPanel() {
 
         {lastLatency && (
           <p className="metrics-line">
-            <strong>Last reply:</strong> {lastLatency.totalLatencyMs} ms (last words → first sound)
+            <strong>Last reply (approx.):</strong> ~{lastLatency.totalLatencyMs} ms (last transcript
+            event → first audio, includes {UTTERANCE_SETTLE_MS} ms pause wait)
             {' | '}
             <strong>Server:</strong> {lastLatency.serverLatencyMs} ms
             {' | '}
@@ -414,7 +434,9 @@ export function CallPanel() {
                     <span className="muted small">
                       {' '}
                       — {msg.model}
-                      {msg.totalLatencyMs !== undefined ? ` (${msg.totalLatencyMs} ms total` : ''}
+                      {msg.totalLatencyMs !== undefined
+                        ? ` (~${msg.totalLatencyMs} ms approx. total`
+                        : ''}
                       {msg.serverLatencyMs !== undefined
                         ? `, ${msg.serverLatencyMs} ms server)`
                         : msg.totalLatencyMs !== undefined

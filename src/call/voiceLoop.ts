@@ -6,6 +6,8 @@ export const FIXED_GREETING_TEXT =
 export const BROWSER_CHAT_TIMEOUT_MS = 10500;
 export const MAX_CLIENT_HISTORY_TURNS = 10;
 export const POST_TTS_RESUME_DELAY_MS = 300;
+export const UTTERANCE_SETTLE_MS = 700;
+export const UTTERANCE_MAX_WAIT_MS = 6000;
 export const DEFAULT_STT_LANG = 'en-IN';
 
 export interface ChatTurnPayload {
@@ -279,12 +281,17 @@ export interface RecognitionSupervisorCallbacks {
   onMicStatus: (statusMessage: string | null, isFatalError: boolean) => void;
   restartDelayMs?: number;
   maxRestarts?: number;
+  settleMs?: number;
+  maxWaitMs?: number;
+  nowMs?: () => number;
 }
 
 /**
  * Keeps Chrome SpeechRecognition alive across the full call.
  * Intentional pauses during Aria's TTS do NOT count against the unexpected-restart cap,
  * and successful recognized speech resets the unexpected-restart counter to 0.
+ * Buffers multi-chunk final segments across brief mid-sentence pauses (UTTERANCE_SETTLE_MS)
+ * and keeps timestamps scoped strictly to the active utterance.
  */
 export class RecognitionSupervisor {
   private readonly callbacks: RecognitionSupervisorCallbacks;
@@ -294,10 +301,20 @@ export class RecognitionSupervisor {
   private consecutiveRestarts = 0;
   private lastErrorCode: string | null = null;
   private restartTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
-  private speechEndAt: number | null = null;
+
+  private pendingFinalParts: string[] = [];
+  private lastInterimNormalized = '';
+  private lastSpeechActivityAt: number | null = null;
+  private utteranceStartedAt: number | null = null;
+  private settleTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+  private maxWaitTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
 
   constructor(callbacks: RecognitionSupervisorCallbacks) {
     this.callbacks = callbacks;
+  }
+
+  private now(): number {
+    return (this.callbacks.nowMs ?? (() => performance.now()))();
   }
 
   getRestartCount(): number {
@@ -313,6 +330,7 @@ export class RecognitionSupervisor {
     this.pausedForTts = options?.startPaused === true;
     this.consecutiveRestarts = 0;
     this.lastErrorCode = null;
+    this.clearUtteranceBuffer();
     this.callbacks.onMicStatus(null, false);
     if (!this.pausedForTts) {
       this.launch();
@@ -325,6 +343,7 @@ export class RecognitionSupervisor {
     }
     this.pausedForTts = true;
     this.clearRestartTimer();
+    this.clearUtteranceBuffer();
     const current = this.instance;
     this.instance = null;
     if (current) {
@@ -343,6 +362,7 @@ export class RecognitionSupervisor {
     }
     this.pausedForTts = false;
     this.lastErrorCode = null;
+    this.clearUtteranceBuffer();
     if (!this.instance) {
       this.launch();
     }
@@ -352,6 +372,7 @@ export class RecognitionSupervisor {
     this.callActive = false;
     this.pausedForTts = false;
     this.clearRestartTimer();
+    this.clearUtteranceBuffer();
     const current = this.instance;
     this.instance = null;
     if (current) {
@@ -371,6 +392,71 @@ export class RecognitionSupervisor {
     }
   }
 
+  private clearUtteranceTimers() {
+    if (this.settleTimer !== null) {
+      globalThis.clearTimeout(this.settleTimer);
+      this.settleTimer = null;
+    }
+    if (this.maxWaitTimer !== null) {
+      globalThis.clearTimeout(this.maxWaitTimer);
+      this.maxWaitTimer = null;
+    }
+  }
+
+  private clearUtteranceBuffer() {
+    this.clearUtteranceTimers();
+    this.pendingFinalParts = [];
+    this.lastInterimNormalized = '';
+    this.lastSpeechActivityAt = null;
+    this.utteranceStartedAt = null;
+  }
+
+  private scheduleSettleTimer() {
+    if (this.settleTimer !== null) {
+      globalThis.clearTimeout(this.settleTimer);
+    }
+    const settleMs = this.callbacks.settleMs ?? UTTERANCE_SETTLE_MS;
+    this.settleTimer = globalThis.setTimeout(() => {
+      this.settleTimer = null;
+      this.flushBufferedUtterance();
+    }, settleMs);
+  }
+
+  private ensureMaxWaitTimer() {
+    if (this.maxWaitTimer !== null) {
+      return;
+    }
+    const maxWaitMs = this.callbacks.maxWaitMs ?? UTTERANCE_MAX_WAIT_MS;
+    this.maxWaitTimer = globalThis.setTimeout(() => {
+      this.maxWaitTimer = null;
+      this.flushBufferedUtterance();
+    }, maxWaitMs);
+  }
+
+  private flushBufferedUtterance() {
+    this.clearUtteranceTimers();
+    if (!this.callActive || this.pausedForTts) {
+      this.pendingFinalParts = [];
+      this.lastInterimNormalized = '';
+      this.lastSpeechActivityAt = null;
+      this.utteranceStartedAt = null;
+      return;
+    }
+
+    const combined = this.pendingFinalParts.join(' ').replace(/\s+/g, ' ').trim();
+    const endAt = this.lastSpeechActivityAt;
+    this.pendingFinalParts = [];
+    this.lastInterimNormalized = '';
+    this.lastSpeechActivityAt = null;
+    this.utteranceStartedAt = null;
+
+    if (!combined) {
+      return;
+    }
+
+    this.callbacks.onFinalTranscript(combined, endAt);
+  }
+
   private launch() {
     if (!this.callActive || this.pausedForTts) {
       return;
@@ -382,15 +468,40 @@ export class RecognitionSupervisor {
           return;
         }
         this.lastErrorCode = null;
+        // Clear stale timestamps only if no utterance is currently buffered across a restart.
+        if (this.pendingFinalParts.length === 0 && !this.lastInterimNormalized) {
+          this.lastSpeechActivityAt = null;
+          this.utteranceStartedAt = null;
+        }
         this.callbacks.onListeningChange(true);
       },
       onSpeechEnd: () => {
-        this.speechEndAt = performance.now();
+        if (!this.callActive || this.pausedForTts) {
+          return;
+        }
+        // Ignore speech/sound end events if no speech occurred or settle window already started.
+        if (this.utteranceStartedAt === null || this.pendingFinalParts.length > 0) {
+          return;
+        }
+        const t = this.now();
+        if (this.lastSpeechActivityAt === null || t >= this.lastSpeechActivityAt) {
+          this.lastSpeechActivityAt = t;
+        }
         this.callbacks.onSpeechEnd?.();
       },
       onInterimTranscript: (transcript) => {
         if (!this.callActive || this.pausedForTts) {
           return;
+        }
+        const trimmed = transcript.trim();
+        if (trimmed && trimmed !== this.lastInterimNormalized) {
+          const t = this.now();
+          this.lastInterimNormalized = trimmed;
+          this.utteranceStartedAt ??= t;
+          this.lastSpeechActivityAt = t;
+          if (this.pendingFinalParts.length > 0) {
+            this.scheduleSettleTimer();
+          }
         }
         this.callbacks.onInterimTranscript(transcript);
       },
@@ -402,12 +513,20 @@ export class RecognitionSupervisor {
         if (!trimmed) {
           return;
         }
+        const t = this.now();
         this.consecutiveRestarts = 0;
         this.lastErrorCode = null;
         this.callbacks.onMicStatus(null, false);
-        const endAt = this.speechEndAt;
-        this.speechEndAt = null;
-        this.callbacks.onFinalTranscript(trimmed, endAt);
+
+        this.utteranceStartedAt ??= t;
+        // Keep earlier changed-interim timestamp if present so we don't under-report post-speech STT delay.
+        if (this.lastSpeechActivityAt === null || !this.lastInterimNormalized) {
+          this.lastSpeechActivityAt = t;
+        }
+        this.lastInterimNormalized = '';
+        this.pendingFinalParts.push(trimmed);
+        this.ensureMaxWaitTimer();
+        this.scheduleSettleTimer();
       },
       onError: (errorCode) => {
         this.lastErrorCode = errorCode;
@@ -419,6 +538,7 @@ export class RecognitionSupervisor {
         ) {
           this.callActive = false;
           this.instance = null;
+          this.clearUtteranceBuffer();
           this.callbacks.onListeningChange(false);
           this.callbacks.onMicStatus(mapSpeechError(errorCode), true);
         }
@@ -428,12 +548,20 @@ export class RecognitionSupervisor {
         this.callbacks.onListeningChange(false);
 
         if (!this.callActive) {
+          this.clearUtteranceBuffer();
           return;
         }
 
         // Intentional pause while Aria speaks must never consume restart attempts.
         if (this.pausedForTts) {
           return;
+        }
+
+        // Clear timestamps if idle so no stale timestamp survives into a future turn.
+        // Preserve pendingFinalParts and settle/maxWait timers across restarts mid-utterance.
+        if (this.pendingFinalParts.length === 0 && !this.lastInterimNormalized) {
+          this.lastSpeechActivityAt = null;
+          this.utteranceStartedAt = null;
         }
 
         const decision = decideAutoRestart({
@@ -453,6 +581,7 @@ export class RecognitionSupervisor {
           }, this.callbacks.restartDelayMs ?? 200);
         } else {
           this.callActive = false;
+          this.clearUtteranceBuffer();
           const msg =
             this.lastErrorCode && this.lastErrorCode !== 'no-speech'
               ? mapSpeechError(this.lastErrorCode)
@@ -502,7 +631,7 @@ export interface VoiceConversationCallbacks {
   chatTimeoutMs?: number;
   resumeDelayMs?: number;
   nowMs?: () => number;
-  onStatusChange: (status: 'Listening' | 'Thinking' | 'Speaking' | 'Idle') => void;
+  onStatusChange: (status: 'Listening' | 'Thinking' | 'Speaking' | 'Resuming mic' | 'Idle') => void;
   onMessagesChange: (messages: ConversationMessage[]) => void;
   onError: (error: string | null) => void;
   onWarning: (warning: string | null) => void;
@@ -758,13 +887,13 @@ export class VoiceConversationController {
       globalThis.clearTimeout(this.resumeTimer);
     }
     const delay = this.cb.resumeDelayMs ?? POST_TTS_RESUME_DELAY_MS;
+    this.cb.onStatusChange('Resuming mic');
     this.resumeTimer = globalThis.setTimeout(() => {
       this.resumeTimer = null;
       if (!this.active || this.generation !== myGen) {
         return;
       }
       this.cb.supervisor.resumeAfterTts();
-      this.cb.onStatusChange('Listening');
     }, delay);
   }
 }
