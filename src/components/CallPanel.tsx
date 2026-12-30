@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   CallStartCoordinator,
   fetchStatusHealth,
@@ -46,18 +46,21 @@ export interface CallPanelProps {
   onTurnBusyChange?: (busy: boolean) => void;
   registerPreviewRunner?: (fn: ((voice: VoiceOptionLike) => void) | null) => void;
   onCallRecordsChange?: (records: StructuredCallRecord[], storageWarning: string | null) => void;
+  middlePanel?: ReactNode;
 }
 
 function getOrderStatusBadgeClass(status: AuraOrder['status']): string {
   switch (status) {
     case 'Processing':
-      return 'badge warn';
+      return 'badge processing';
     case 'Cancelled':
       return 'badge fail';
     case 'Delivered':
       return 'badge ok';
+    case 'Shipped':
+      return 'badge info';
     default:
-      return 'badge';
+      return 'badge warn';
   }
 }
 
@@ -68,6 +71,7 @@ export function CallPanel({
   onTurnBusyChange,
   registerPreviewRunner,
   onCallRecordsChange,
+  middlePanel,
 }: CallPanelProps) {
   const [coordinator] = useState(() => new CallStartCoordinator());
   const voiceSettingsRef = useRef<VoiceSettings>(voiceSettings);
@@ -490,41 +494,40 @@ export function CallPanel({
   })();
 
   return (
-    <section className="call-shell">
-      <div className="diag-card">
-        <div className="call-header-row">
-          <div>
-            <h2>Aria — Aura Skincare Voice Support</h2>
-            <p className="muted">
-              Click Start Call and speak naturally. Language mic mode ({voiceSettings.language} →{' '}
-              {voiceSettings.language === 'Hindi' ? 'hi-IN' : 'en-IN'}) starts per call (use the
-              Mic toggle to flip EN/HI mid-call); barge-in lets you interrupt Aria while filtering
-              brief noise and speaker echo.
-            </p>
-          </div>
-          <div className="server-status-group">
-            <span
-              className={
-                serverProbe.checking
-                  ? 'badge warn'
-                  : serverProbe.result?.ok
-                    ? 'badge ok'
-                    : 'badge fail'
-              }
-            >
-              {statusBadgeText}
-            </span>
-            <button
-              type="button"
-              className="btn"
-              disabled={serverProbe.checking || isChecking || isActive}
-              onClick={() => {
-                void runServerCheck();
-              }}
-            >
-              Recheck Server
-            </button>
-          </div>
+    <>
+      <section className="diag-card call-column" aria-label="Aria Voice Support">
+        <div className="call-header-top">
+          <h2>Aria — Aura Skincare Voice Support</h2>
+          <p className="muted">
+            Click Start Call and speak naturally. Language mic mode ({voiceSettings.language} →{' '}
+            {voiceSettings.language === 'Hindi' ? 'hi-IN' : 'en-IN'}) starts per call (use Mic
+            toggle to flip EN/HI mid-call); barge-in lets you interrupt Aria while filtering brief
+            noise and speaker echo.
+          </p>
+        </div>
+
+        <div className="server-status-group">
+          <span
+            className={
+              serverProbe.checking
+                ? 'badge warn'
+                : serverProbe.result?.ok
+                  ? 'badge ok'
+                  : 'badge fail'
+            }
+          >
+            {statusBadgeText}
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={serverProbe.checking || isChecking || isActive}
+            onClick={() => {
+              void runServerCheck();
+            }}
+          >
+            Recheck Server
+          </button>
         </div>
 
         <div className="call-controls-row">
@@ -534,6 +537,11 @@ export function CallPanel({
             disabled={isChecking || isActive}
             onClick={handleStartCall}
           >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+              <line x1="12" x2="12" y1="19" y2="22" />
+            </svg>
             {isChecking ? 'Starting Call...' : 'Start Call'}
           </button>
           <button
@@ -553,30 +561,19 @@ export function CallPanel({
           >
             Mic: {activeSttLang === 'hi-IN' ? 'Hindi (hi-IN)' : 'EN / Hinglish (en-IN)'}
           </button>
-          <span className="call-status-pill">
-            <strong>Status:</strong> {callStatusLabel}
-          </span>
-          <span className="muted small">
-            Female voices available: {approvedFemaleVoices.length}
-          </span>
         </div>
 
-        {lastLatency && (
-          <p className="metrics-line">
-            <strong>Last reply (approx.):</strong> ~{lastLatency.totalLatencyMs} ms (last transcript
-            event → first audio, includes {UTTERANCE_SETTLE_MS} ms pause wait)
-            {' | '}
-            <strong>Server:</strong> {lastLatency.serverLatencyMs} ms (
-            {lastLatency.modelCalls ?? 1} model call{(lastLatency.modelCalls ?? 1) > 1 ? 's' : ''})
-            {' | '}
-            <strong>Model:</strong> <code>{lastLatency.model}</code>
-          </p>
-        )}
+        <div className="call-status-bar">
+          <span>
+            <strong>Status:</strong> {callStatusLabel}
+          </span>
+          <span aria-hidden="true">•</span>
+          <span>Female voices available: {approvedFemaleVoices.length}</span>
+        </div>
 
         {(sessionMeta.verifiedOrderId || sessionMeta.toolsUsed.length > 0) && (
           <p className="metrics-line">
-            <strong>Verified order:</strong>{' '}
-            {sessionMeta.verifiedOrderId ?? 'None'}
+            <strong>Verified order:</strong> {sessionMeta.verifiedOrderId ?? 'None'}
             {' | '}
             <strong>Tools used:</strong>{' '}
             {sessionMeta.toolsUsed.length > 0 ? sessionMeta.toolsUsed.join(', ') : 'None'}
@@ -636,83 +633,121 @@ export function CallPanel({
 
         <div className="transcript-section">
           <h3>Conversation ({messages.length})</h3>
-          {messages.length === 0 ? (
-            <p className="muted small">No messages yet. Click Start Call to begin.</p>
-          ) : (
-            <ul className="log-list">
-              {messages.map((msg) => (
-                <li key={msg.id} className={msg.kind === 'error' ? 'msg-error' : undefined}>
-                  <span className="mono">[{msg.timestamp}]</span>{' '}
-                  <strong>
-                    {msg.speaker === 'aria'
-                      ? msg.kind === 'error'
-                        ? 'Aria (Error)'
-                        : 'Aria'
-                      : 'Customer'}
-                    :
-                  </strong>{' '}
-                  {msg.text}
-                  {msg.model && (
-                    <span className="muted small">
-                      {' '}
-                      — {msg.model}
-                      {msg.totalLatencyMs !== undefined
-                        ? ` (~${msg.totalLatencyMs} ms approx. total`
-                        : ''}
-                      {msg.serverLatencyMs !== undefined
-                        ? `, ${msg.serverLatencyMs} ms server)`
-                        : msg.totalLatencyMs !== undefined
-                          ? ')'
+          <div className="conversation-box">
+            {messages.length === 0 ? (
+              <div className="conversation-empty">
+                <span className="conversation-empty-icon" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+                    <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                    <line x1="12" x2="12" y1="19" y2="22" />
+                  </svg>
+                </span>
+                <p className="conversation-empty-title">No messages yet.</p>
+                <p className="muted small">Click Start Call to begin speaking with Aria.</p>
+              </div>
+            ) : (
+              <ul className="log-list">
+                {messages.map((msg) => (
+                  <li
+                    key={msg.id}
+                    className={
+                      msg.kind === 'error'
+                        ? 'msg-error'
+                        : msg.speaker === 'customer'
+                          ? 'msg-customer'
+                          : undefined
+                    }
+                  >
+                    <span className="mono">[{msg.timestamp}]</span>{' '}
+                    <strong>
+                      {msg.speaker === 'aria'
+                        ? msg.kind === 'error'
+                          ? 'Aria (Error)'
+                          : 'Aria'
+                        : 'Customer'}
+                      :
+                    </strong>{' '}
+                    {msg.text}
+                    {msg.model && (
+                      <span className="muted small">
+                        {' '}
+                        — {msg.model}
+                        {msg.totalLatencyMs !== undefined
+                          ? ` (~${msg.totalLatencyMs} ms approx. total`
                           : ''}
-                    </span>
-                  )}
-                </li>
-              ))}
-            </ul>
-          )}
+                        {msg.serverLatencyMs !== undefined
+                          ? `, ${msg.serverLatencyMs} ms server)`
+                          : msg.totalLatencyMs !== undefined
+                            ? ')'
+                            : ''}
+                      </span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            <div className="latency-footer">
+              {lastLatency ? (
+                <>
+                  <strong>Last reply (approx.):</strong> ~{lastLatency.totalLatencyMs} ms (includes{' '}
+                  {UTTERANCE_SETTLE_MS} ms pause wait) | <strong>Server:</strong>{' '}
+                  {lastLatency.serverLatencyMs} ms ({lastLatency.modelCalls ?? 1} call
+                  {(lastLatency.modelCalls ?? 1) > 1 ? 's' : ''}) |{' '}
+                  <code>{lastLatency.model}</code>
+                </>
+              ) : (
+                <span>Live Response Latency: -- ms</span>
+              )}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {middlePanel}
+
+      <section className="diag-card orders-column" aria-label="Demo Orders">
+        <div className="panel-header-row">
+          <div>
+            <h2>Demo Orders ({orderState.orders.length})</h2>
+            <p className="muted small">Cancellations update immediately across calls.</p>
+          </div>
+          <button type="button" className="btn btn-sm" onClick={handleResetDemoData}>
+            Reset demo data
+          </button>
         </div>
 
-        <div className="orders-section">
-          <div className="orders-header-row">
-            <div>
-              <h3>Demo Orders ({orderState.orders.length})</h3>
-              <p className="muted small">
-                Cancellations update immediately and persist in this browser across calls.
-              </p>
-            </div>
-            <button type="button" className="btn" onClick={handleResetDemoData}>
-              Reset demo data
-            </button>
-          </div>
+        {orderState.storageWarning && <p className="alert warn">{orderState.storageWarning}</p>}
 
-          {orderState.storageWarning && (
-            <p className="alert warn">{orderState.storageWarning}</p>
-          )}
-
-          <div className="orders-grid">
-            {orderState.orders.map((order) => (
-              <div key={order.orderId} className="order-row-card">
-                <div className="order-row-top">
-                  <strong>{order.orderId}</strong>
+        <div className="orders-grid">
+          {orderState.orders.map((order) => (
+            <div key={order.orderId} className="order-row-card">
+              <div className="order-row-top">
+                <strong>{order.orderId}</strong>
+                <div className="order-badges-right">
                   <span className={getOrderStatusBadgeClass(order.status)}>{order.status}</span>
+                  {order.status === 'Processing' && (
+                    <span className="cancellable-hint">Cancellable</span>
+                  )}
                 </div>
-                <div className="small">
-                  {order.customerName} (digits: <code>{order.phoneLast4}</code>) — {order.item} (
-                  {order.valueFormatted}, {order.paymentMethod})
-                </div>
-                <div className="muted small">{order.deliveryEstimate}</div>
               </div>
-            ))}
-          </div>
+              <div className="small">
+                {order.customerName} (digits: <code>{order.phoneLast4}</code>) • {order.item} (
+                {order.valueFormatted}, {order.paymentMethod})
+              </div>
+              <div className="muted small">{order.deliveryEstimate}</div>
+            </div>
+          ))}
         </div>
 
         {lastCallRecord && !isActive && (
-          <div className="orders-section">
+          <div className="orders-latest-record">
             <h3>Latest Call Record</h3>
             <CallRecordDetailCard record={lastCallRecord} />
           </div>
         )}
-      </div>
-    </section>
+      </section>
+    </>
   );
 }

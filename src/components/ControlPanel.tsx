@@ -45,15 +45,15 @@ export function ControlPanel({
   const voiceMismatchNotice = checkVoiceLanguageMismatch(manualVoiceObj, settings.language);
 
   return (
-    <section className="diag-card control-panel-card" aria-label="Voice Control Panel">
-      <div className="orders-header-row">
+    <section className="diag-card control-column" aria-label="Voice Control Panel">
+      <div className="panel-header-row">
         <div>
           <h2>Voice Control Panel</h2>
           <p className="muted small">
             Adjust how Aria speaks. Speed and tone update live from her very next reply.
           </p>
         </div>
-        <button type="button" className="btn" onClick={onReset}>
+        <button type="button" className="btn btn-sm" onClick={onReset}>
           Reset to defaults
         </button>
       </div>
@@ -112,55 +112,57 @@ export function ControlPanel({
           </p>
         </div>
 
-        <div className="control-block">
-          <div className="control-label-row">
-            <span>
-              <strong>Reply length:</strong> {settings.replyLength}
-            </span>
-            <span className="badge ok">Live mid-call</span>
+        <div className="control-sub-stack">
+          <div className="control-block">
+            <div className="control-label-row">
+              <span>
+                <strong>Reply length:</strong> {settings.replyLength}
+              </span>
+              <span className="badge ok">Live mid-call</span>
+            </div>
+            <div className="tone-row" role="group" aria-label="Reply length">
+              {ALLOWED_REPLY_LENGTHS.map((len) => (
+                <button
+                  key={len}
+                  type="button"
+                  className={settings.replyLength === len ? 'btn active' : 'btn'}
+                  onClick={() => onChange({ ...settings, replyLength: len })}
+                >
+                  {len}
+                </button>
+              ))}
+            </div>
+            <p className="muted small">
+              Short keeps replies to 1–2 sentences; Detailed gives 3–5 helpful sentences.
+            </p>
           </div>
-          <div className="tone-row" role="group" aria-label="Reply length">
-            {ALLOWED_REPLY_LENGTHS.map((len) => (
-              <button
-                key={len}
-                type="button"
-                className={settings.replyLength === len ? 'btn active' : 'btn'}
-                onClick={() => onChange({ ...settings, replyLength: len })}
-              >
-                {len}
-              </button>
-            ))}
-          </div>
-          <p className="muted small">
-            Short keeps replies to 1–2 sentences; Detailed gives 3–5 helpful sentences.
-          </p>
-        </div>
 
-        <div className="control-block">
-          <div className="control-label-row">
-            <span>
-              <strong>Language:</strong> {settings.language}
-            </span>
-            <span className="badge warn">Applies from next call</span>
+          <div className="control-block">
+            <div className="control-label-row">
+              <span>
+                <strong>Language:</strong> {settings.language}
+              </span>
+              <span className="badge warn">Applies from next call</span>
+            </div>
+            <div className="tone-row" role="group" aria-label="Language">
+              {ALLOWED_VOICE_LANGUAGES.map((lang) => (
+                <button
+                  key={lang}
+                  type="button"
+                  className={settings.language === lang ? 'btn active' : 'btn'}
+                  onClick={() => onChange({ ...settings, language: lang })}
+                >
+                  {lang}
+                </button>
+              ))}
+            </div>
+            <p className="muted small">
+              Mic starts in <code>hi-IN</code> for Hindi, or <code>en-IN</code> for English/Hinglish.{' '}
+              <strong>Auto-detect does not reliably recognize spoken Hindi on en-IN</strong> — use
+              the mid-call <strong>Mic</strong> toggle or select Hindi mode when speaking Devanagari
+              Hindi.
+            </p>
           </div>
-          <div className="tone-row" role="group" aria-label="Language">
-            {ALLOWED_VOICE_LANGUAGES.map((lang) => (
-              <button
-                key={lang}
-                type="button"
-                className={settings.language === lang ? 'btn active' : 'btn'}
-                onClick={() => onChange({ ...settings, language: lang })}
-              >
-                {lang}
-              </button>
-            ))}
-          </div>
-          <p className="muted small">
-            Mic starts in <code>hi-IN</code> for Hindi, or <code>en-IN</code> for English/Hinglish.{' '}
-            <strong>Auto-detect does not reliably recognize spoken Hindi on en-IN</strong> — use
-            the mid-call <strong>Mic</strong> toggle or select Hindi mode when speaking Devanagari
-            Hindi.
-          </p>
         </div>
 
         <div className="control-block">
@@ -178,13 +180,14 @@ export function ControlPanel({
               <li className="voice-item-row">
                 <button
                   type="button"
-                  className={!settings.preferredVoiceName ? 'btn active' : 'btn'}
+                  className={!settings.preferredVoiceName ? 'btn btn-sm active' : 'btn btn-sm'}
                   onClick={() => onChange({ ...settings, preferredVoiceName: '' })}
                 >
                   {!settings.preferredVoiceName ? 'Selected' : 'Use'}
                 </button>
                 <span className="small voice-item-name">
-                  Auto by language <span className="muted">(Google हिन्दी for HI/Hinglish, EN female for English)</span>
+                  Auto by language{' '}
+                  <span className="muted">(Google हिन्दी for HI/Hinglish, EN female)</span>
                 </span>
               </li>
               {approvedVoices.map((voice) => {
@@ -193,17 +196,17 @@ export function ControlPanel({
                   <li key={`${voice.name}-${voice.lang}`} className="voice-item-row">
                     <button
                       type="button"
-                      className={isSelected ? 'btn active' : 'btn'}
+                      className={isSelected ? 'btn btn-sm active' : 'btn btn-sm'}
                       onClick={() => onChange({ ...settings, preferredVoiceName: voice.name })}
                     >
                       {isSelected ? 'Selected' : 'Use'}
                     </button>
-                    <span className="small voice-item-name">
+                    <span className="small voice-item-name" title={`${voice.name} (${voice.lang})`}>
                       {voice.name} <span className="muted">({voice.lang})</span>
                     </span>
                     <button
                       type="button"
-                      className="btn"
+                      className="btn btn-sm"
                       disabled={previewDisabled}
                       onClick={() => onPreviewVoice(voice)}
                     >

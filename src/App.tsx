@@ -79,7 +79,15 @@ export function App() {
     <div className="app-container">
       <nav className="top-nav" aria-label="Workspace Views">
         <div className="brand-title">
-          <strong>Aura Skincare</strong> — Aria Voice Agent
+          <span className="brand-mark" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z" />
+              <path d="M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12" />
+            </svg>
+          </span>
+          <strong>Aura Skincare</strong>
+          <span className="brand-divider">|</span>
+          <span className="brand-subtitle">Aria Voice Agent</span>
         </div>
         <div className="nav-tabs">
           <button
@@ -107,7 +115,7 @@ export function App() {
       </nav>
 
       {activeTab === 'call' ? (
-        <div className="workspace-stack">
+        <div className="workspace-grid">
           <CallPanel
             voiceSettings={settingsState.settings}
             voices={voices}
@@ -115,17 +123,19 @@ export function App() {
             onTurnBusyChange={setTurnBusy}
             registerPreviewRunner={registerPreviewRunner}
             onCallRecordsChange={handleCallRecordsChange}
-          />
-          <ControlPanel
-            settings={settingsState.settings}
-            storageWarning={settingsState.storageWarning}
-            callActive={callActive}
-            voices={voices}
-            previewDisabled={turnBusy}
-            previewNotice={previewNotice}
-            onChange={handleSettingsChange}
-            onPreviewVoice={handlePreviewVoice}
-            onReset={handleResetSettings}
+            middlePanel={
+              <ControlPanel
+                settings={settingsState.settings}
+                storageWarning={settingsState.storageWarning}
+                callActive={callActive}
+                voices={voices}
+                previewDisabled={turnBusy}
+                previewNotice={previewNotice}
+                onChange={handleSettingsChange}
+                onPreviewVoice={handlePreviewVoice}
+                onReset={handleResetSettings}
+              />
+            }
           />
         </div>
       ) : activeTab === 'history' ? (
