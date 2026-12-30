@@ -89,6 +89,7 @@ export interface ChatSuccessBody {
   cancelledOrderId?: string | null;
   pendingCancelOrderId?: string | null;
   handoff?: HumanHandoffRecord | null;
+  detectedLanguage?: SupportedReplyLanguage;
   sessionToken: string;
 }
 
@@ -766,6 +767,7 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
         cancelledOrderId: params.cancelledOrderId ?? null,
         pendingCancelOrderId: sessionState.pendingCancelOrderId,
         handoff: params.handoff ?? null,
+        detectedLanguage: targetLanguage,
         sessionToken: nextToken,
       },
     };

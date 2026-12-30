@@ -8,6 +8,7 @@ import {
   getConnectionErrorSpeech,
   getGreetingText,
   resolveReplyLanguage,
+  type SupportedReplyLanguage,
 } from '../../shared/localizedReplies.ts';
 
 export const FIXED_GREETING_TEXT =
@@ -40,7 +41,32 @@ export interface ChatApiSuccess {
   cancelledOrderId?: string | null;
   pendingCancelOrderId?: string | null;
   handoff?: HumanHandoffRecord | null;
+  detectedLanguage?: SupportedReplyLanguage;
   sessionToken?: string | null;
+}
+
+export interface CallServerEvent {
+  timestamp: string;
+  ok: boolean;
+  verifiedOrderId: string | null;
+  cancelledOrderId: string | null;
+  toolsUsed: string[];
+  handoff: HumanHandoffRecord | null;
+  detectedLanguage: SupportedReplyLanguage | null;
+  error: string | null;
+}
+
+export interface CallRecordSnapshotSource {
+  startedAtIso: string;
+  endedAtIso: string;
+  transcript: ConversationMessage[];
+  serverEvents: CallServerEvent[];
+  verifiedOrderId: string | null;
+  cancelledOrderId: string | null;
+  toolsUsed: string[];
+  handoff: HumanHandoffRecord | null;
+  language: SupportedReplyLanguage;
+  voiceSettings: VoiceSettings;
 }
 
 export interface ChatApiFailure {
@@ -144,6 +170,12 @@ export async function requestChatReply(params: {
           data.handoff && typeof data.handoff === 'object' && !Array.isArray(data.handoff)
             ? (data.handoff as HumanHandoffRecord)
             : null,
+        detectedLanguage:
+          data.detectedLanguage === 'English' ||
+          data.detectedLanguage === 'Hindi' ||
+          data.detectedLanguage === 'Hinglish'
+            ? data.detectedLanguage
+            : undefined,
         sessionToken: typeof data.sessionToken === 'string' ? data.sessionToken : null,
       };
     }
@@ -767,8 +799,12 @@ export class VoiceConversationController {
   private callSessionId = '';
   private sessionToken: string | null = null;
   private verifiedOrderId: string | null = null;
+  private cancelledOrderId: string | null = null;
   private toolsUsedInCall: string[] = [];
   private handoff: HumanHandoffRecord | null = null;
+  private serverEvents: CallServerEvent[] = [];
+  private startedAtIso = '';
+  private detectedLanguage: SupportedReplyLanguage = 'English';
 
   constructor(cb: VoiceConversationCallbacks) {
     this.cb = cb;
@@ -843,6 +879,25 @@ export class VoiceConversationController {
   }
 
   /**
+   * Exports server-derived facts, transcript, and language/settings snapshot for Task 5 call records.
+   */
+  exportCallSnapshot(): CallRecordSnapshotSource {
+    const liveSettings = this.cb.getVoiceSettings?.() ?? DEFAULT_VOICE_SETTINGS;
+    return {
+      startedAtIso: this.startedAtIso || new Date().toISOString(),
+      endedAtIso: new Date().toISOString(),
+      transcript: [...this.messages],
+      serverEvents: [...this.serverEvents],
+      verifiedOrderId: this.verifiedOrderId,
+      cancelledOrderId: this.cancelledOrderId,
+      toolsUsed: [...this.toolsUsedInCall],
+      handoff: this.handoff,
+      language: this.detectedLanguage,
+      voiceSettings: liveSettings,
+    };
+  }
+
+  /**
    * Discards the current session token and verified-order metadata (e.g. on Reset demo data).
    */
   clearSessionToken() {
@@ -866,14 +921,19 @@ export class VoiceConversationController {
       `call-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     this.sessionToken = null;
     this.verifiedOrderId = null;
+    this.cancelledOrderId = null;
     this.toolsUsedInCall = [];
     this.handoff = null;
+    this.serverEvents = [];
+    this.startedAtIso = new Date().toISOString();
     this.cb.onError(null);
     this.cb.onWarning(null);
     this.cb.onMessagesChange([]);
     this.cb.onSessionMetaChange?.({ verifiedOrderId: null, toolsUsed: [], handoff: null });
 
     const startSettings = this.cb.getVoiceSettings?.() ?? DEFAULT_VOICE_SETTINGS;
+    this.detectedLanguage =
+      startSettings.language === 'Auto-detect' ? 'English' : startSettings.language;
     const greetingText = getGreetingText(startSettings.language);
     this.addMessage('aria', greetingText, { kind: 'greeting' });
     this.history.push({ role: 'model', text: greetingText });
@@ -949,7 +1009,18 @@ export class VoiceConversationController {
         const errorLang = resolveReplyLanguage({
           setting: liveSettings.language,
           utterance: trimmed,
-          lastDetectedLanguage: null,
+          lastDetectedLanguage: this.detectedLanguage,
+        });
+        this.detectedLanguage = errorLang;
+        this.serverEvents.push({
+          timestamp: new Date().toISOString(),
+          ok: false,
+          verifiedOrderId: this.verifiedOrderId,
+          cancelledOrderId: this.cancelledOrderId,
+          toolsUsed: [],
+          handoff: null,
+          detectedLanguage: errorLang,
+          error: outcome.error,
         });
         this.addMessage('aria', outcome.error, { kind: 'error' });
         this.cb.onError(outcome.error);
@@ -971,11 +1042,31 @@ export class VoiceConversationController {
       this.toolsUsedInCall = [...mergedTools];
     }
     if (outcome.cancelledOrderId) {
+      this.cancelledOrderId = outcome.cancelledOrderId;
       this.cb.onOrderCancelled?.(outcome.cancelledOrderId);
     }
     if (outcome.handoff) {
       this.handoff = outcome.handoff;
     }
+    if (outcome.detectedLanguage) {
+      this.detectedLanguage = outcome.detectedLanguage;
+    } else {
+      this.detectedLanguage = resolveReplyLanguage({
+        setting: liveSettings.language,
+        utterance: trimmed,
+        lastDetectedLanguage: this.detectedLanguage,
+      });
+    }
+    this.serverEvents.push({
+      timestamp: new Date().toISOString(),
+      ok: true,
+      verifiedOrderId: outcome.verifiedOrderId ?? null,
+      cancelledOrderId: outcome.cancelledOrderId ?? null,
+      toolsUsed: outcome.toolsUsed ?? [],
+      handoff: outcome.handoff ?? null,
+      detectedLanguage: outcome.detectedLanguage ?? this.detectedLanguage,
+      error: null,
+    });
     this.cb.onSessionMetaChange?.({
       verifiedOrderId: this.verifiedOrderId,
       toolsUsed: this.toolsUsedInCall,
