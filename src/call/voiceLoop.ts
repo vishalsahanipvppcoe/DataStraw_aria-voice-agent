@@ -1,9 +1,8 @@
 import { decideAutoRestart, mapSpeechError, splitIntoSentences } from '../speech/speechUtils.ts';
 import {
-  evaluateBargeInCandidate,
+  interruption,
   isPostTtsTailEcho,
   POST_TTS_ECHO_WINDOW_MS,
-  type BargeInMode,
 } from '../speech/bargeInFilter.ts';
 import type { HumanHandoffRecord } from '../../shared/orderTools.ts';
 import {
@@ -419,9 +418,11 @@ export class RecognitionSupervisor {
   private readonly callbacks: RecognitionSupervisorCallbacks;
   private callActive = false;
   private pausedForTts = false;
+  private thinking = false;
   private speakingForBargeIn = false;
   private activeAriaUtterance = '';
-  private bargeInMode: BargeInMode = 'smart';
+  private bargeInSourceReply = '';
+  private bargeInSeedText = '';
   private postTtsEchoGuardText = '';
   private postTtsEchoUntilMs = 0;
   private bargeInHandler: ((transcript: string) => void) | null = null;
@@ -468,8 +469,11 @@ export class RecognitionSupervisor {
   startCallListening(options?: { startPaused?: boolean }) {
     this.callActive = true;
     this.pausedForTts = options?.startPaused === true;
+    this.thinking = false;
     this.speakingForBargeIn = false;
     this.activeAriaUtterance = '';
+    this.bargeInSourceReply = '';
+    this.bargeInSeedText = '';
     this.postTtsEchoGuardText = '';
     this.postTtsEchoUntilMs = 0;
     this.consecutiveRestarts = 0;
@@ -482,17 +486,37 @@ export class RecognitionSupervisor {
   }
 
   /**
-   * Keeps Chrome SpeechRecognition active while Aria speaks so genuine customer
-   * interruptions trigger barge-in while noise and speaker echo are filtered.
+   * Ignores mic transcripts while /api/chat is in flight without stopping or
+   * restarting the active SpeechRecognition instance.
    */
-  beginSpeaking(ariaText: string, mode: BargeInMode = 'smart') {
+  setThinking(thinking: boolean) {
+    if (!this.callActive) {
+      return;
+    }
+    this.thinking = thinking;
+    if (thinking) {
+      this.speakingForBargeIn = false;
+      this.activeAriaUtterance = '';
+      this.bargeInSourceReply = '';
+      this.bargeInSeedText = '';
+      this.clearUtteranceBuffer();
+    }
+  }
+
+  /**
+   * Keeps the continuous Chrome SpeechRecognition active while Aria speaks so
+   * words added beyond Aria's current reply trigger immediate barge-in.
+   */
+  beginSpeaking(ariaText: string) {
     if (!this.callActive) {
       return;
     }
     this.pausedForTts = false;
+    this.thinking = false;
     this.speakingForBargeIn = true;
     this.activeAriaUtterance = ariaText;
-    this.bargeInMode = mode;
+    this.bargeInSourceReply = '';
+    this.bargeInSeedText = '';
     this.postTtsEchoGuardText = '';
     this.postTtsEchoUntilMs = 0;
     this.lastErrorCode = null;
@@ -511,8 +535,11 @@ export class RecognitionSupervisor {
     if (!this.callActive) {
       return;
     }
+    this.thinking = false;
     this.speakingForBargeIn = false;
     this.activeAriaUtterance = '';
+    this.bargeInSourceReply = '';
+    this.bargeInSeedText = '';
     this.postTtsEchoGuardText = ariaText;
     this.postTtsEchoUntilMs = this.now() + POST_TTS_ECHO_WINDOW_MS;
     this.clearUtteranceBuffer();
@@ -523,8 +550,11 @@ export class RecognitionSupervisor {
       return;
     }
     this.pausedForTts = true;
+    this.thinking = false;
     this.speakingForBargeIn = false;
     this.activeAriaUtterance = '';
+    this.bargeInSourceReply = '';
+    this.bargeInSeedText = '';
     this.postTtsEchoGuardText = '';
     this.postTtsEchoUntilMs = 0;
     this.clearRestartTimer();
@@ -546,8 +576,11 @@ export class RecognitionSupervisor {
       return;
     }
     this.pausedForTts = false;
+    this.thinking = false;
     this.speakingForBargeIn = false;
     this.activeAriaUtterance = '';
+    this.bargeInSourceReply = '';
+    this.bargeInSeedText = '';
     this.lastErrorCode = null;
     this.clearUtteranceBuffer();
     if (!this.instance) {
@@ -565,10 +598,9 @@ export class RecognitionSupervisor {
     }
     const wasSpeaking = this.speakingForBargeIn;
     const ariaText = this.activeAriaUtterance;
-    const mode = this.bargeInMode;
     this.pauseForTts();
     if (wasSpeaking) {
-      this.beginSpeaking(ariaText, mode);
+      this.beginSpeaking(ariaText);
     } else {
       this.resumeAfterTts();
     }
@@ -577,8 +609,11 @@ export class RecognitionSupervisor {
   stopAll() {
     this.callActive = false;
     this.pausedForTts = false;
+    this.thinking = false;
     this.speakingForBargeIn = false;
     this.activeAriaUtterance = '';
+    this.bargeInSourceReply = '';
+    this.bargeInSeedText = '';
     this.postTtsEchoGuardText = '';
     this.postTtsEchoUntilMs = 0;
     this.clearRestartTimer();
@@ -672,9 +707,10 @@ export class RecognitionSupervisor {
       return;
     }
 
-    const created = this.callbacks.createRecognition({
+    let created: RecognitionInstanceLike | null = null;
+    created = this.callbacks.createRecognition({
       onStart: () => {
-        if (!this.callActive || this.pausedForTts) {
+        if (this.instance !== created || !this.callActive || this.pausedForTts) {
           return;
         }
         this.lastErrorCode = null;
@@ -686,7 +722,7 @@ export class RecognitionSupervisor {
         this.callbacks.onListeningChange(true);
       },
       onSpeechEnd: () => {
-        if (!this.callActive || this.pausedForTts) {
+        if (this.instance !== created || !this.callActive || this.pausedForTts || this.thinking) {
           return;
         }
         // Ignore speech/sound end events if no speech occurred or settle window already started.
@@ -700,27 +736,27 @@ export class RecognitionSupervisor {
         this.callbacks.onSpeechEnd?.();
       },
       onInterimTranscript: (transcript) => {
-        if (!this.callActive || this.pausedForTts) {
+        if (this.instance !== created || !this.callActive || this.pausedForTts || this.thinking) {
           return;
         }
         const trimmed = transcript.trim();
+        let displayText = transcript;
         if (this.speakingForBargeIn) {
           if (!trimmed) {
             return;
           }
-          const decision = evaluateBargeInCandidate(
-            trimmed,
-            this.activeAriaUtterance,
-            this.bargeInMode,
-          );
-          if (!decision.shouldInterrupt) {
+          const cutText = interruption(trimmed, this.activeAriaUtterance);
+          if (cutText === null) {
             return;
           }
+          this.bargeInSourceReply = this.activeAriaUtterance;
+          this.bargeInSeedText = cutText;
           this.speakingForBargeIn = false;
           this.activeAriaUtterance = '';
           this.postTtsEchoGuardText = '';
           this.postTtsEchoUntilMs = 0;
-          (this.bargeInHandler ?? this.callbacks.onBargeIn)?.(trimmed);
+          displayText = cutText;
+          (this.bargeInHandler ?? this.callbacks.onBargeIn)?.(cutText);
         } else if (
           trimmed &&
           this.now() <= this.postTtsEchoUntilMs &&
@@ -729,39 +765,45 @@ export class RecognitionSupervisor {
           return;
         }
 
-        if (trimmed && trimmed !== this.lastInterimNormalized) {
+        const normalizedDisplay = displayText.trim();
+        if (normalizedDisplay && normalizedDisplay !== this.lastInterimNormalized) {
           const t = this.now();
-          this.lastInterimNormalized = trimmed;
+          this.lastInterimNormalized = normalizedDisplay;
           this.utteranceStartedAt ??= t;
           this.lastSpeechActivityAt = t;
           if (this.pendingFinalParts.length > 0) {
             this.scheduleSettleTimer();
           }
         }
-        this.callbacks.onInterimTranscript(transcript);
+        this.callbacks.onInterimTranscript(displayText);
       },
       onFinalTranscript: (transcript) => {
-        if (!this.callActive || this.pausedForTts) {
+        if (this.instance !== created || !this.callActive || this.pausedForTts || this.thinking) {
           return;
         }
         const trimmed = transcript.trim();
         if (!trimmed) {
           return;
         }
+        let finalSegment = trimmed;
         if (this.speakingForBargeIn) {
-          const decision = evaluateBargeInCandidate(
-            trimmed,
-            this.activeAriaUtterance,
-            this.bargeInMode,
-          );
-          if (!decision.shouldInterrupt) {
+          const cutText = interruption(trimmed, this.activeAriaUtterance);
+          if (cutText === null) {
             return;
           }
+          this.bargeInSourceReply = '';
+          this.bargeInSeedText = '';
           this.speakingForBargeIn = false;
           this.activeAriaUtterance = '';
           this.postTtsEchoGuardText = '';
           this.postTtsEchoUntilMs = 0;
-          (this.bargeInHandler ?? this.callbacks.onBargeIn)?.(trimmed);
+          finalSegment = cutText;
+          (this.bargeInHandler ?? this.callbacks.onBargeIn)?.(cutText);
+        } else if (this.bargeInSourceReply) {
+          const stripped = interruption(trimmed, this.bargeInSourceReply);
+          finalSegment = stripped ?? trimmed;
+          this.bargeInSourceReply = '';
+          this.bargeInSeedText = '';
         } else if (this.now() <= this.postTtsEchoUntilMs) {
           if (isPostTtsTailEcho(trimmed, this.postTtsEchoGuardText)) {
             return;
@@ -781,11 +823,14 @@ export class RecognitionSupervisor {
           this.lastSpeechActivityAt = t;
         }
         this.lastInterimNormalized = '';
-        this.pendingFinalParts.push(trimmed);
+        this.pendingFinalParts.push(finalSegment);
         this.ensureMaxWaitTimer();
         this.scheduleSettleTimer();
       },
       onError: (errorCode) => {
+        if (this.instance !== created) {
+          return;
+        }
         this.lastErrorCode = errorCode;
         if (
           errorCode === 'not-allowed' ||
@@ -801,6 +846,9 @@ export class RecognitionSupervisor {
         }
       },
       onEnd: () => {
+        if (this.instance !== created) {
+          return;
+        }
         this.instance = null;
         this.callbacks.onListeningChange(false);
 
@@ -809,9 +857,18 @@ export class RecognitionSupervisor {
           return;
         }
 
-        // Intentional pause while Aria speaks must never consume restart attempts.
+        // Intentional pause while Aria plays a preview or toggles mic must never consume restart attempts.
         if (this.pausedForTts) {
           return;
+        }
+
+        // Preserve interrupted words if Chrome closes recognition before emitting isFinal.
+        if (this.pendingFinalParts.length === 0 && this.bargeInSeedText) {
+          this.pendingFinalParts.push(this.bargeInSeedText);
+          this.bargeInSeedText = '';
+          this.bargeInSourceReply = '';
+          this.ensureMaxWaitTimer();
+          this.scheduleSettleTimer();
         }
 
         // Clear timestamps if idle so no stale timestamp survives into a future turn.
@@ -821,17 +878,17 @@ export class RecognitionSupervisor {
           this.utteranceStartedAt = null;
         }
 
-        // Silence/aborted restarts while Aria is speaking for barge-in must not
+        // Silence/aborted restarts while Aria is speaking for barge-in or thinking must not
         // exhaust the fatal restart limit across a multi-turn call.
         if (
-          this.speakingForBargeIn &&
+          (this.speakingForBargeIn || this.thinking) &&
           (!this.lastErrorCode ||
             this.lastErrorCode === 'no-speech' ||
             this.lastErrorCode === 'aborted')
         ) {
           this.clearRestartTimer();
           this.restartTimer = globalThis.setTimeout(() => {
-            if (this.callActive && !this.pausedForTts) {
+            if (this.callActive && !this.pausedForTts && !this.instance) {
               this.launch();
             }
           }, this.callbacks.restartDelayMs ?? 200);
@@ -849,7 +906,7 @@ export class RecognitionSupervisor {
           this.consecutiveRestarts = decision.nextCount;
           this.clearRestartTimer();
           this.restartTimer = globalThis.setTimeout(() => {
-            if (this.callActive && !this.pausedForTts) {
+            if (this.callActive && !this.pausedForTts && !this.instance) {
               this.launch();
             }
           }, this.callbacks.restartDelayMs ?? 200);
@@ -924,7 +981,6 @@ export interface VoiceConversationCallbacks {
   getLocallyCancelledOrderIds?: () => string[];
   onOrderCancelled?: (orderId: string) => void;
   getVoiceSettings?: () => VoiceSettings;
-  bargeInMode?: BargeInMode;
 }
 
 /**
@@ -1130,7 +1186,7 @@ export class VoiceConversationController {
 
     this.processingTurn = true;
     this.cb.onError(null);
-    this.cb.supervisor.pauseForTts();
+    this.cb.supervisor.setThinking(true);
     this.cb.onStatusChange('Thinking');
 
     const recentHistory = capConversationHistory(this.history, MAX_CLIENT_HISTORY_TURNS);
@@ -1198,7 +1254,12 @@ export class VoiceConversationController {
         this.speakReply(myGen, getConnectionErrorSpeech(errorLang), null, null);
         return;
       }
-      this.scheduleResume(myGen);
+      if (this.cb.supervisor.isRecognitionRunning()) {
+        this.cb.supervisor.setThinking(false);
+        this.cb.onStatusChange('Listening');
+      } else {
+        this.scheduleResume(myGen);
+      }
       return;
     }
 
@@ -1356,12 +1417,13 @@ export class VoiceConversationController {
     }
 
     if (!ttsPlan.driver) {
+      this.cb.supervisor.setThinking(false);
       this.processingTurn = false;
       this.scheduleResume(myGen);
       return;
     }
 
-    this.cb.supervisor.beginSpeaking(text, this.cb.bargeInMode ?? 'smart');
+    this.cb.supervisor.beginSpeaking(text);
     this.cb.onStatusChange('Speaking');
 
     let completed = false;

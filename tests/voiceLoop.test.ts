@@ -247,15 +247,17 @@ test('End Call cancels pending /api/chat request, stops mic, cancels TTS, and ig
   controller.endSession();
   assert.strictEqual(recognitionAborted, true);
 
-  // 2) End Call while /api/chat is pending aborts fetch and ignores late reply
+  // 2) End Call while /api/chat is pending keeps single mic alive during Thinking, aborts fetch & mic on End Call
+  recognitionAborted = false;
   controller.startSession();
   const spokenDuringGreeting = ttsSpokenCount;
   await new Promise((r) => setTimeout(r, 20));
 
   const turnPromise = controller.handleFinalTranscript('Hi Aria', 100);
+  assert.strictEqual(recognitionStopped, false);
   controller.endSession();
   assert.strictEqual(aborted, true);
-  assert.strictEqual(recognitionStopped, true);
+  assert.strictEqual(recognitionAborted, true);
 
   fetchGate.resolve(
     Response.json({

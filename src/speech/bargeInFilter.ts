@@ -1,144 +1,56 @@
 /**
- * Pure transcript-level barge-in, background-noise, and speaker-echo filtering
- * used while Aria is speaking (Chrome Web Speech API).
+ * Transcript-level barge-in and post-speech tail-echo filtering for Chrome Web Speech API.
  *
- * Architectural note: Chrome's SpeechRecognition manages an internal black-box
- * microphone stream and does not accept MediaStream constraints (such as
- * getUserMedia echoCancellation). Filtering therefore operates on recognition
- * tokens, explicit cue words, and overlap against Aria's active utterance.
+ * Core idea: strip words Aria is currently saying from what the microphone heard,
+ * then treat any stop word or 3+ remaining fresh words as an intentional interruption.
  */
 
-export type BargeInMode = 'smart' | 'stop_words_only';
+export const POST_TTS_ECHO_WINDOW_MS = 900;
+export const POST_TTS_ECHO_OVERLAP_RATIO = 0.7;
 
-export const BARGE_IN_CUE_WORDS: ReadonlySet<string> = new Set([
+const BARGE_IN_STOP_WORDS = new Set([
   'stop',
   'wait',
   'ruko',
-  'बस',
+  'bas',
   'रुको',
+  'रुकिए',
+  'बस',
 ]);
 
-export const BARGE_IN_MIN_GENERAL_WORDS = 2;
-export const BARGE_IN_MIN_GENERAL_CHARS = 6;
-export const BARGE_IN_ECHO_OVERLAP_RATIO = 0.75;
-export const BARGE_IN_BIGRAM_ECHO_RATIO = 0.6;
-export const POST_TTS_ECHO_WINDOW_MS = 900;
-export const POST_TTS_ECHO_OVERLAP_RATIO = 0.75;
-
-export interface BargeInDecision {
-  shouldInterrupt: boolean;
-  reason:
-    | 'empty'
-    | 'echo_rejected'
-    | 'noise_rejected'
-    | 'stop_words_only_rejected'
-    | 'cue_word'
-    | 'multi_word_speech';
-  matchedRatio: number;
-  novelWordCount: number;
-  wordCount: number;
-}
-
-/**
- * Splits a transcript into normalized lowercase word tokens while keeping
- * Devanagari combining marks and alphanumeric/hyphenated tokens (e.g. ord-101) intact.
- */
 export function tokenizeBargeInWords(text: string): string[] {
-  if (!text) {
-    return [];
-  }
-  const tokens: string[] = [];
-  for (const part of text.toLowerCase().trim().split(/\s+/)) {
-    const cleaned = part.replace(/^[^\p{L}\p{N}\p{M}]+|[^\p{L}\p{N}\p{M}]+$/gu, '');
-    if (cleaned.length > 0) {
-      tokens.push(cleaned);
-    }
-  }
-  return tokens;
-}
-
-function measureEchoOverlap(
-  candidateTokens: readonly string[],
-  ariaUtterance: string,
-): { matchedCount: number; novelWordCount: number; matchedRatio: number } {
-  if (candidateTokens.length === 0 || !ariaUtterance.trim()) {
-    return {
-      matchedCount: 0,
-      novelWordCount: candidateTokens.length,
-      matchedRatio: 0,
-    };
-  }
-  const ariaWordSet = new Set(tokenizeBargeInWords(ariaUtterance));
-  let matchedCount = 0;
-  for (const token of candidateTokens) {
-    if (ariaWordSet.has(token)) {
-      matchedCount += 1;
-    }
-  }
-  const novelWordCount = candidateTokens.length - matchedCount;
-  const matchedRatio = matchedCount / candidateTokens.length;
-  return { matchedCount, novelWordCount, matchedRatio };
-}
-
-function hasMatchingBigram(
-  candidateTokens: readonly string[],
-  ariaTokens: readonly string[],
-): boolean {
-  if (candidateTokens.length < 2 || ariaTokens.length < 2) {
-    return false;
-  }
-  const ariaBigrams = new Set<string>();
-  for (let i = 0; i < ariaTokens.length - 1; i++) {
-    ariaBigrams.add(`${ariaTokens[i]}\0${ariaTokens[i + 1]}`);
-  }
-  for (let i = 0; i < candidateTokens.length - 1; i++) {
-    if (ariaBigrams.has(`${candidateTokens[i]}\0${candidateTokens[i + 1]}`)) {
-      return true;
-    }
-  }
-  return false;
+  return text.toLowerCase().replace(/<[^>]*>/g, ' ').match(/[\p{L}\p{M}\p{N}]+/gu) ?? [];
 }
 
 /**
- * Detects whether a transcript captured while Aria speaks is likely speaker echo
- * of Aria's active utterance rather than new customer speech.
- * Allows genuine customer speech even if it shares common words or introduces new digits/order IDs.
+ * Removes words present in Aria's current full reply (`reply`) from `heard`,
+ * returning the interrupting customer phrase starting at the first fresh word,
+ * or `null` if heard speech is only echo/noise.
  */
-export function isLikelyAriaEcho(
-  candidateTranscript: string,
-  activeAriaUtterance: string,
-): { isEcho: boolean; matchedRatio: number; novelWordCount: number; wordCount: number } {
-  const tokens = tokenizeBargeInWords(candidateTranscript);
-  const { novelWordCount, matchedRatio } = measureEchoOverlap(tokens, activeAriaUtterance);
-  if (tokens.length === 0) {
-    return { isEcho: false, matchedRatio: 0, novelWordCount: 0, wordCount: 0 };
-  }
-  if (tokens.length === 1) {
-    return {
-      isEcho: novelWordCount === 0,
-      matchedRatio,
-      novelWordCount,
-      wordCount: 1,
-    };
-  }
-  const ariaTokens = tokenizeBargeInWords(activeAriaUtterance);
-  const ariaWordSet = new Set(ariaTokens);
-  const hasNovelNumericToken = tokens.some((t) => /\d/.test(t) && !ariaWordSet.has(t));
-  if (hasNovelNumericToken) {
-    return { isEcho: false, matchedRatio, novelWordCount, wordCount: tokens.length };
-  }
+export function interruption(heard: string, reply: string): string | null {
+  const stop = BARGE_IN_STOP_WORDS;
+  const words = (s: string): string[] =>
+    s.toLowerCase().replace(/<[^>]*>/g, ' ').match(/[\p{L}\p{M}\p{N}]+/gu) ?? [];
+  const said = new Set(words(reply));
+  const all = words(heard);
+  const fresh = all.filter((w) => !said.has(w));
+  const hit = fresh.some((w) => stop.has(w)) || fresh.length >= 3;
+  return hit ? all.slice(all.findIndex((w) => !said.has(w))).join(' ') : null;
+}
 
-  const isEcho =
-    (matchedRatio >= BARGE_IN_ECHO_OVERLAP_RATIO && novelWordCount <= 1) ||
-    (matchedRatio >= BARGE_IN_BIGRAM_ECHO_RATIO &&
-      novelWordCount <= 1 &&
-      hasMatchingBigram(tokens, ariaTokens));
-  return { isEcho, matchedRatio, novelWordCount, wordCount: tokens.length };
+function normalizeTailStem(word: string): string {
+  if (word.length <= 4) {
+    return word;
+  }
+  return word
+    .replace(/([bcdfgjklmnpqrstvwxz])\1(?:ed|ing)$/u, '$1')
+    .replace(/(?:ed|ing|es|s)$/u, '');
 }
 
 /**
- * Drops multi-word speaker tail echoes arriving shortly after Aria finishes speaking,
- * while never blocking 1-word customer replies (such as "Yes", "No", or "1177").
+ * Short post-speech echo guard after Aria finishes speaking normally.
+ * Drops multi-word trailing echo fragments of Aria's just-finished reply
+ * while never dropping "yes", "no", or digits.
  */
 export function isPostTtsTailEcho(
   candidateTranscript: string,
@@ -148,79 +60,24 @@ export function isPostTtsTailEcho(
   if (tokens.length < 2) {
     return false;
   }
-  const { novelWordCount, matchedRatio } = measureEchoOverlap(tokens, lastAriaUtterance);
-  return matchedRatio >= POST_TTS_ECHO_OVERLAP_RATIO && novelWordCount <= 1;
-}
-
-/**
- * Evaluates whether a recognized transcript during Aria's TTS playback should
- * interrupt Aria and preserve the customer's words for the next turn.
- */
-export function evaluateBargeInCandidate(
-  candidateTranscript: string,
-  activeAriaUtterance: string,
-  mode: BargeInMode = 'smart',
-): BargeInDecision {
-  const tokens = tokenizeBargeInWords(candidateTranscript);
-  const echo = isLikelyAriaEcho(candidateTranscript, activeAriaUtterance);
-
-  if (tokens.length === 0) {
-    return {
-      shouldInterrupt: false,
-      reason: 'empty',
-      matchedRatio: 0,
-      novelWordCount: 0,
-      wordCount: 0,
-    };
+  if (tokens.some((t) => t === 'yes' || t === 'no' || /\d/.test(t))) {
+    return false;
   }
 
-  // Cue words undergo the echo check too ("hello" and "aria" are excluded from cues).
-  if (echo.isEcho) {
-    return {
-      shouldInterrupt: false,
-      reason: 'echo_rejected',
-      matchedRatio: echo.matchedRatio,
-      novelWordCount: echo.novelWordCount,
-      wordCount: tokens.length,
-    };
+  const ariaTokens = tokenizeBargeInWords(lastAriaUtterance);
+  if (ariaTokens.length === 0) {
+    return false;
   }
+  const ariaSet = new Set(ariaTokens);
+  const ariaStems = new Set(ariaTokens.map(normalizeTailStem));
 
-  if (tokens.some((token) => BARGE_IN_CUE_WORDS.has(token))) {
-    return {
-      shouldInterrupt: true,
-      reason: 'cue_word',
-      matchedRatio: echo.matchedRatio,
-      novelWordCount: echo.novelWordCount,
-      wordCount: tokens.length,
-    };
+  let matchedCount = 0;
+  for (const token of tokens) {
+    if (ariaSet.has(token) || ariaStems.has(normalizeTailStem(token))) {
+      matchedCount += 1;
+    }
   }
-
-  if (mode === 'stop_words_only') {
-    return {
-      shouldInterrupt: false,
-      reason: 'stop_words_only_rejected',
-      matchedRatio: echo.matchedRatio,
-      novelWordCount: echo.novelWordCount,
-      wordCount: tokens.length,
-    };
-  }
-
-  const nonSpaceChars = tokens.join('').length;
-  if (tokens.length >= BARGE_IN_MIN_GENERAL_WORDS && nonSpaceChars >= BARGE_IN_MIN_GENERAL_CHARS) {
-    return {
-      shouldInterrupt: true,
-      reason: 'multi_word_speech',
-      matchedRatio: echo.matchedRatio,
-      novelWordCount: echo.novelWordCount,
-      wordCount: tokens.length,
-    };
-  }
-
-  return {
-    shouldInterrupt: false,
-    reason: 'noise_rejected',
-    matchedRatio: echo.matchedRatio,
-    novelWordCount: echo.novelWordCount,
-    wordCount: tokens.length,
-  };
+  const novelCount = tokens.length - matchedCount;
+  const matchedRatio = matchedCount / tokens.length;
+  return matchedRatio >= POST_TTS_ECHO_OVERLAP_RATIO && novelCount <= 1;
 }

@@ -1,9 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  BARGE_IN_CUE_WORDS,
-  evaluateBargeInCandidate,
-  isLikelyAriaEcho,
+  interruption,
   isPostTtsTailEcho,
   tokenizeBargeInWords,
 } from '../src/speech/bargeInFilter.ts';
@@ -13,81 +11,61 @@ import {
   type RecognitionInstanceLike,
 } from '../src/call/voiceLoop.ts';
 
-test('bargeInFilter accepts one-word interrupt cues across English, Hinglish, and Hindi while excluding hello and aria', () => {
-  const ariaGreeting = "Hello! I'm Aria from Aura Skincare support. How can I help you today?";
+test('interruption strips Aria words first and triggers on stop words or 3+ fresh words', () => {
+  const reply =
+    'Standard delivery for our Aura Skincare orders typically takes three to five business days.';
 
-  assert.strictEqual(BARGE_IN_CUE_WORDS.has('hello'), false);
-  assert.strictEqual(BARGE_IN_CUE_WORDS.has('aria'), false);
+  // Pure echo and short non-stop noise return null
+  assert.strictEqual(interruption('standard delivery for aura skincare', reply), null);
+  assert.strictEqual(interruption('uh hmm', reply), null);
+  assert.strictEqual(interruption('hello', "Hello! I'm Aria from Aura Skincare support."), null);
+  assert.strictEqual(interruption('aria', "Hello! I'm Aria from Aura Skincare support."), null);
 
-  for (const cue of ['Stop', 'Wait', 'Ruko', 'बस', 'रुको!']) {
-    const decision = evaluateBargeInCandidate(cue, ariaGreeting);
-    assert.strictEqual(decision.shouldInterrupt, true, `Expected cue "${cue}" to interrupt`);
-    assert.strictEqual(decision.reason, 'cue_word');
-  }
+  // Stop words interrupt in 1 word (even if prefixed by Aria's echoed words)
+  assert.strictEqual(interruption('stop', reply), 'stop');
+  assert.strictEqual(interruption('three to five business days Stop', reply), 'stop');
+  assert.strictEqual(interruption('Ruko', reply), 'ruko');
+  assert.strictEqual(interruption('रुको!', reply), 'रुको');
+  assert.strictEqual(interruption('रुकिए', reply), 'रुकिए');
+  assert.strictEqual(interruption('बस', reply), 'बस');
 
-  // Tokenization keeps Devanagari matras and order IDs intact
-  assert.deepStrictEqual(tokenizeBargeInWords('रुको! Wait, check ORD-101.'), [
-    'रुको',
-    'wait',
-    'check',
-    'ord-101',
+  // Cue word literally spoken by Aria is stripped unless customer adds new stop/fresh words
+  assert.strictEqual(interruption('please wait a second', 'Please wait a second while I check.'), null);
+
+  // 3+ fresh words interrupt cleanly and return from the first fresh word onwards
+  assert.strictEqual(
+    interruption('business days Wait, what is the shipping charge?', reply),
+    'wait what is the shipping charge',
+  );
+  assert.strictEqual(
+    interruption('three to five please cancel order 103', reply),
+    'please cancel order 103',
+  );
+
+  // Tag artifacts like </S> are stripped before counting words
+  assert.deepStrictEqual(tokenizeBargeInWords('And I just stopped </S>'), [
+    'and',
+    'i',
+    'just',
+    'stopped',
   ]);
-
-  // "hello" and "aria" alone do NOT trigger cue barge-in
-  assert.strictEqual(evaluateBargeInCandidate('hello', 'Some neutral reply').shouldInterrupt, false);
-  assert.strictEqual(evaluateBargeInCandidate('aria', 'Some neutral reply').shouldInterrupt, false);
 });
 
-test('bargeInFilter applies echo check to cue words and rejects brief noise without blocking genuine speech', () => {
-  const ariaWaitReply = 'Please wait a second while I check your Aura Skincare order ORD-103.';
+test('isPostTtsTailEcho drops garbled tail echo with </S> while never dropping yes, no, or digits', () => {
+  const justSpoken = 'I am listening and I can stop right there. How would you like me to help you?';
 
-  // Cue word literally present in Aria's active utterance is suppressed as possible echo
-  const singleWaitEcho = evaluateBargeInCandidate('wait', ariaWaitReply);
-  assert.strictEqual(singleWaitEcho.shouldInterrupt, false);
-  assert.strictEqual(singleWaitEcho.reason, 'echo_rejected');
+  assert.strictEqual(isPostTtsTailEcho('Yes', justSpoken), false);
+  assert.strictEqual(isPostTtsTailEcho('No', justSpoken), false);
+  assert.strictEqual(isPostTtsTailEcho('yes please', justSpoken), false);
+  assert.strictEqual(isPostTtsTailEcho('1177', justSpoken), false);
+  assert.strictEqual(isPostTtsTailEcho('order 103', justSpoken), false);
 
-  // Genuine user interruption containing "Wait" + new words/order ID is NOT suppressed
-  const waitWithOrder = evaluateBargeInCandidate('Wait, check ORD-101', ariaWaitReply);
-  assert.strictEqual(waitWithOrder.shouldInterrupt, true);
-
-  // Genuine speech repeating a common word ("order", "check") interrupts cleanly
-  const checkOrder = evaluateBargeInCandidate('Check my order ORD-105', ariaWaitReply);
-  assert.strictEqual(checkOrder.shouldInterrupt, true);
-
-  // Brief noise / single stray tokens rejected
-  for (const noise of ['', '...', 'uh', 'hmm', 'um eh', 'ok']) {
-    const decision = evaluateBargeInCandidate(noise, ariaWaitReply);
-    assert.strictEqual(decision.shouldInterrupt, false, `Expected noise "${noise}" to be rejected`);
-  }
-
-  // Speaker echo fragments (including 1 garbled word like Task 1.5 "accord") rejected
-  assert.strictEqual(isLikelyAriaEcho('Aura Skincare order', ariaWaitReply).isEcho, true);
-  assert.strictEqual(
-    isLikelyAriaEcho('your order accord', 'Let me check your order ORD-103.').isEcho,
-    true,
-  );
-
-  // Stop-words-only fallback rejects multi-word non-cue speech while keeping cue words
-  assert.strictEqual(
-    evaluateBargeInCandidate('Cancel my order', ariaWaitReply, 'stop_words_only').shouldInterrupt,
-    false,
-  );
-  assert.strictEqual(
-    evaluateBargeInCandidate('Ruko', ariaWaitReply, 'stop_words_only').shouldInterrupt,
-    true,
-  );
+  // Garbled Chrome speaker tail from live test (18:46:45)
+  assert.strictEqual(isPostTtsTailEcho('And I just stopped right there </S>', justSpoken), true);
+  assert.strictEqual(isPostTtsTailEcho('please how would you', justSpoken), true);
 });
 
-test('isPostTtsTailEcho drops multi-word speaker tail echoes while keeping 1-word yes/no answers', () => {
-  const ariaPrompt = 'Should I cancel ORD-103 for you? Please say yes or no.';
-
-  assert.strictEqual(isPostTtsTailEcho('Yes', ariaPrompt), false);
-  assert.strictEqual(isPostTtsTailEcho('no', ariaPrompt), false);
-  assert.strictEqual(isPostTtsTailEcho('1177', ariaPrompt), false);
-  assert.strictEqual(isPostTtsTailEcho('please say yes or', ariaPrompt), true);
-});
-
-test('VoiceConversationController interrupts TTS on genuine barge-in, rejects noise/echo, and preserves interrupting words for next turn', async () => {
+test('VoiceConversationController keeps one recognition instance across Thinking -> Speaking and preserves interrupting words + following chunks', async () => {
   let latestHandlers: {
     onStart: () => void;
     onSpeechEnd: () => void;
@@ -96,17 +74,17 @@ test('VoiceConversationController interrupts TTS on genuine barge-in, rejects no
     onError: (errorCode: string) => void;
     onEnd: () => void;
   } | null = null;
-
+  let createCount = 0;
   let ttsCancelCount = 0;
-  let holdSecondReplyCallback: (() => void) | null = null;
-  const postedUserMessages: string[] = [];
-  const statuses: string[] = [];
+  let holdReplyEnd: (() => void) | null = null;
+  const postedMessages: string[] = [];
 
   const supervisor = new RecognitionSupervisor({
     restartDelayMs: 5,
     settleMs: 15,
     maxWaitMs: 60,
     createRecognition: (h) => {
+      createCount += 1;
       latestHandlers = h;
       const inst: RecognitionInstanceLike = {
         start: () => h.onStart(),
@@ -133,11 +111,9 @@ test('VoiceConversationController interrupts TTS on genuine barge-in, rejects no
         speakChunk: (chunkText, handlers) => {
           handlers.onStart();
           if (chunkText.includes('Hello!')) {
-            // Greeting completes immediately
             handlers.onEnd();
           } else {
-            // First reply stays Speaking until customer interrupts or test completes it
-            holdSecondReplyCallback = handlers.onEnd;
+            holdReplyEnd = handlers.onEnd;
           }
         },
         cancel: () => {
@@ -147,27 +123,26 @@ test('VoiceConversationController interrupts TTS on genuine barge-in, rejects no
     }),
     fetchImpl: async (_input, init) => {
       const body = JSON.parse(String(init?.body ?? '{}')) as { message: string };
-      postedUserMessages.push(body.message);
-      if (postedUserMessages.length === 1) {
+      postedMessages.push(body.message);
+      if (postedMessages.length === 1) {
         return Response.json({
           ok: true,
-          reply: 'Aura Skincare offers free shipping on orders above 499 rupees across India.',
+          reply:
+            'Standard delivery for our Aura Skincare orders typically takes three to five business days.',
           model: 'gemini-3.1-flash-lite',
           fallbackUsed: false,
-          serverLatencyMs: 60,
+          serverLatencyMs: 40,
         });
       }
       return Response.json({
         ok: true,
-        reply: 'Please share the last 4 digits of your phone number for ORD-101.',
+        reply: 'Shipping is free on orders of 499 rupees and above.',
         model: 'gemini-3.1-flash-lite',
         fallbackUsed: false,
-        serverLatencyMs: 55,
+        serverLatencyMs: 35,
       });
     },
-    onStatusChange: (s) => {
-      statuses.push(s);
-    },
+    onStatusChange: () => undefined,
     onMessagesChange: () => undefined,
     onError: () => undefined,
     onWarning: () => undefined,
@@ -175,37 +150,77 @@ test('VoiceConversationController interrupts TTS on genuine barge-in, rejects no
   });
 
   controller.startSession();
-  await new Promise((r) => setTimeout(r, 20));
-  assert.strictEqual(supervisor.isRecognitionRunning(), true);
-
-  // Trigger Turn 1 reply and leave it in Speaking
-  await controller.handleFinalTranscript('What is shipping policy?', 100);
   await new Promise((r) => setTimeout(r, 15));
+  const initialCount = createCount;
+
+  // Turn 1 goes Thinking -> Speaking WITHOUT destroying/recreating the recognition instance
+  await controller.handleFinalTranscript('Delivery time?', 100);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(createCount, initialCount);
   assert.strictEqual(supervisor.isSpeakingForBargeIn(), true);
 
-  // 1) Brief noise ("uh") and speaker echo ("Aura Skincare offers free") must NOT cancel TTS
-  latestHandlers!.onInterimTranscript('uh');
-  latestHandlers!.onFinalTranscript('uh');
-  latestHandlers!.onInterimTranscript('Aura Skincare offers free');
-  latestHandlers!.onFinalTranscript('Aura Skincare offers free');
-  await new Promise((r) => setTimeout(r, 25));
+  // Echo during Speaking does NOT interrupt
+  latestHandlers!.onInterimTranscript('three to five business days');
   assert.strictEqual(ttsCancelCount, 0);
-  assert.strictEqual(supervisor.isSpeakingForBargeIn(), true);
-  assert.strictEqual(postedUserMessages.length, 1);
 
-  // 2) Genuine interruption ("Wait, check ORD-101") MUST cancel TTS immediately and preserve words for next turn
-  latestHandlers!.onInterimTranscript('Wait, check ORD-101');
+  // Interim interruption strips echoed prefix, cancels TTS immediately, and preserves following words
+  latestHandlers!.onInterimTranscript('business days Wait');
   assert.strictEqual(ttsCancelCount, 1);
   assert.strictEqual(supervisor.isSpeakingForBargeIn(), false);
-  assert.strictEqual(statuses.at(-1), 'Listening');
 
-  latestHandlers!.onFinalTranscript('Wait, check ORD-101');
+  latestHandlers!.onFinalTranscript('business days Wait');
+  latestHandlers!.onFinalTranscript('what is the shipping charge');
   await new Promise((r) => setTimeout(r, 40));
 
-  assert.strictEqual(postedUserMessages.length, 2);
-  assert.strictEqual(postedUserMessages[1], 'Wait, check ORD-101');
-  if (holdSecondReplyCallback) {
-    (holdSecondReplyCallback as () => void)();
+  assert.strictEqual(postedMessages.length, 2);
+  assert.strictEqual(postedMessages[1], 'wait what is the shipping charge');
+
+  if (holdReplyEnd) {
+    (holdReplyEnd as () => void)();
   }
   controller.endSession();
+});
+
+test('RecognitionSupervisor ignores stale events from superseded recognition instances', async () => {
+  const capturedHandlers: Array<{
+    onStart: () => void;
+    onFinalTranscript: (transcript: string) => void;
+    onError: (code: string) => void;
+    onEnd: () => void;
+  }> = [];
+  const finals: string[] = [];
+
+  const supervisor = new RecognitionSupervisor({
+    restartDelayMs: 5,
+    settleMs: 10,
+    createRecognition: (h) => {
+      capturedHandlers.push(h);
+      return {
+        start: () => h.onStart(),
+        stop: () => undefined, // simulate delayed async onend on old instance
+        abort: () => undefined,
+      };
+    },
+    onListeningChange: () => undefined,
+    onFinalTranscript: (text) => finals.push(text),
+    onInterimTranscript: () => undefined,
+    onMicStatus: () => undefined,
+  });
+
+  supervisor.startCallListening();
+  assert.strictEqual(capturedHandlers.length, 1);
+
+  // Switch language creates a second instance while old instance has not emitted onEnd yet
+  supervisor.switchRecognitionLanguage();
+  assert.strictEqual(capturedHandlers.length, 2);
+  assert.strictEqual(supervisor.isRecognitionRunning(), true);
+
+  // Late events from superseded instance #1 must be ignored completely
+  capturedHandlers[0].onFinalTranscript('stale text');
+  capturedHandlers[0].onEnd();
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.strictEqual(finals.length, 0);
+  assert.strictEqual(supervisor.isRecognitionRunning(), true);
+  supervisor.stopAll();
 });
