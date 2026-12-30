@@ -410,15 +410,62 @@ select {
 }
 
 .conversation-box {
-  margin-top: 0.45rem;
+  margin-top: 0.5rem;
   background: #f9f8f3;
   border: 1px solid #e7e5dc;
   border-radius: 12px;
   padding: 0.75rem;
   display: flex;
   flex-direction: column;
-  min-height: 290px;
-  max-height: 410px;
+  min-height: 360px;
+  max-height: 520px;
+}
+
+.conversation-header-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.eyebrow {
+  display: block;
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #6b706c;
+}
+
+.chat-composer {
+  margin-top: 0.65rem;
+  padding-top: 0.6rem;
+  border-top: 1px solid #e7e5dc;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.chat-composer textarea {
+  width: 100%;
+  font-family: inherit;
+  font-size: 0.85rem;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid #d7d5cc;
+  border-radius: 10px;
+  background: #ffffff;
+  color: #1f2421;
+  resize: vertical;
+  min-height: 56px;
+}
+
+.chat-composer-footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
 }
 
 .conversation-empty {

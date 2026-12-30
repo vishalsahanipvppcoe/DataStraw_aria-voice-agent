@@ -990,6 +990,7 @@ export interface VoiceConversationCallbacks {
 export class VoiceConversationController {
   private readonly cb: VoiceConversationCallbacks;
   private active = false;
+  private voiceEnabled = true;
   private generation = 0;
   private nextMsgId = 1;
   private history: ChatTurnPayload[] = [];
@@ -1041,6 +1042,39 @@ export class VoiceConversationController {
     return this.active;
   }
 
+  isVoiceEnabled(): boolean {
+    return this.active && this.voiceEnabled;
+  }
+
+  isTextSessionActive(): boolean {
+    return this.active && !this.voiceEnabled;
+  }
+
+  /**
+   * Sends a customer message typed in the chat box. Works both during an active
+   * voice call (shares history/tokens and speaks Aria's reply) and before a voice
+   * call starts (starts a silent text session without acquiring the microphone).
+   */
+  async sendTypedMessage(text: string): Promise<boolean> {
+    const trimmed = text.trim();
+    const isSpeakingWithTts = this.active && this.voiceEnabled && this.activeTts !== null;
+    if (!trimmed || this.previewing || this.inFlightAbort !== null) {
+      return false;
+    }
+    if (this.processingTurn && !isSpeakingWithTts) {
+      return false;
+    }
+
+    if (!this.active) {
+      this.startSession({ voiceEnabled: false });
+    } else if (isSpeakingWithTts) {
+      this.handleBargeIn();
+    }
+
+    await this.handleFinalTranscript(trimmed, null);
+    return true;
+  }
+
   /**
    * Plays a voice preview safely: if a call is active, pauses SpeechRecognition
    * before playing and resumes listening only after TTS finishes so the mic cannot
@@ -1057,8 +1091,8 @@ export class VoiceConversationController {
     }
 
     const myGen = this.generation;
-    const wasCallActive = this.active;
-    if (wasCallActive) {
+    const wasVoiceCallActive = this.active && this.voiceEnabled;
+    if (wasVoiceCallActive) {
       this.cb.supervisor.pauseForTts();
       this.cb.onStatusChange('Speaking');
     }
@@ -1077,7 +1111,13 @@ export class VoiceConversationController {
         if (previewHandle && this.activePreviewTts === previewHandle) {
           this.activePreviewTts = null;
         }
-        if (wasCallActive && !cancelled && this.active && this.generation === myGen && !this.processingTurn) {
+        if (
+          wasVoiceCallActive &&
+          !cancelled &&
+          this.active &&
+          this.generation === myGen &&
+          !this.processingTurn
+        ) {
           this.scheduleResume(myGen);
         }
       },
@@ -1135,9 +1175,10 @@ export class VoiceConversationController {
     this.cb.onSessionMetaChange?.({ verifiedOrderId: null, toolsUsed: [], handoff: null });
   }
 
-  startSession() {
+  startSession(options?: { voiceEnabled?: boolean }) {
     this.endSession();
     this.active = true;
+    this.voiceEnabled = options?.voiceEnabled !== false;
     this.generation += 1;
     const myGen = this.generation;
     this.history = [];
@@ -1165,6 +1206,11 @@ export class VoiceConversationController {
     this.addMessage('aria', greetingText, { kind: 'greeting' });
     this.history.push({ role: 'model', text: greetingText });
 
+    if (!this.voiceEnabled) {
+      this.cb.onStatusChange('Idle');
+      return;
+    }
+
     // Arm supervisor paused while fixed greeting speaks, then resume listening cleanly.
     this.cb.supervisor.startCallListening({ startPaused: true });
     this.speakReply(myGen, greetingText, null, null);
@@ -1186,7 +1232,9 @@ export class VoiceConversationController {
 
     this.processingTurn = true;
     this.cb.onError(null);
-    this.cb.supervisor.setThinking(true);
+    if (this.voiceEnabled) {
+      this.cb.supervisor.setThinking(true);
+    }
     this.cb.onStatusChange('Thinking');
 
     const recentHistory = capConversationHistory(this.history, MAX_CLIENT_HISTORY_TURNS);
@@ -1252,6 +1300,10 @@ export class VoiceConversationController {
         this.addMessage('aria', outcome.error, { kind: 'error' });
         this.cb.onError(outcome.error);
         this.speakReply(myGen, getConnectionErrorSpeech(errorLang), null, null);
+        return;
+      }
+      if (!this.voiceEnabled) {
+        this.cb.onStatusChange('Idle');
         return;
       }
       if (this.cb.supervisor.isRecognitionRunning()) {
@@ -1414,6 +1466,21 @@ export class VoiceConversationController {
         model: serverMeta.model,
         serverLatencyMs: serverMeta.serverLatencyMs,
       });
+    }
+
+    if (!this.voiceEnabled) {
+      this.processingTurn = false;
+      if (serverMeta) {
+        this.updateMessageLatency(msgId, serverMeta.serverLatencyMs);
+        this.cb.onLatencyUpdate({
+          model: serverMeta.model,
+          serverLatencyMs: serverMeta.serverLatencyMs,
+          totalLatencyMs: serverMeta.serverLatencyMs,
+          modelCalls: serverMeta.modelCalls,
+        });
+      }
+      this.cb.onStatusChange('Idle');
+      return;
     }
 
     if (!ttsPlan.driver) {

@@ -136,6 +136,8 @@ export function CallPanel({
   const [handoffCard, setHandoffCard] = useState<HumanHandoffRecord | null>(null);
   const [lastCallRecord, setLastCallRecord] = useState<StructuredCallRecord | null>(null);
   const [orderState, setOrderState] = useState(() => loadDemoOrders());
+  const [draftText, setDraftText] = useState('');
+  const [textSessionActive, setTextSessionActive] = useState(false);
 
   const controllerRef = useRef<VoiceConversationController | null>(null);
 
@@ -330,6 +332,18 @@ export function CallPanel({
   }, [coordinator]);
 
   const handleStartCall = useCallback(() => {
+    const existingController = controllerRef.current;
+    if (existingController?.isActive() && existingController.isTextSessionActive()) {
+      const source = existingController.exportCallSnapshot();
+      const existing = loadCallRecords().records;
+      const record = buildStructuredCallRecord({ existingRecords: existing, source });
+      const saved = saveCallRecord(record);
+      setLastCallRecord(record);
+      onCallRecordsChange?.(saved.records, saved.storageWarning);
+      existingController.endSession();
+    }
+
+    setTextSessionActive(false);
     setChatError(null);
     setVoiceWarning(null);
     setMicWarning(null);
@@ -400,11 +414,26 @@ export function CallPanel({
       onCallRecordsChange?.(saved.records, saved.storageWarning);
     }
     controller?.endSession();
+    setTextSessionActive(false);
     setInterimText('');
     coordinator.endCall((next) => {
       setSnapshot(next);
     });
   }, [coordinator, onCallRecordsChange]);
+
+  const handleSendTypedMessage = useCallback(() => {
+    const trimmed = draftText.trim();
+    const controller = controllerRef.current;
+    if (!trimmed || !controller || turnStatus === 'Thinking') {
+      return;
+    }
+    setDraftText('');
+    setChatError(null);
+    if (!controller.isActive()) {
+      setTextSessionActive(true);
+    }
+    void controller.sendTypedMessage(trimmed);
+  }, [draftText, turnStatus]);
 
   const handleToggleMicLang = useCallback(() => {
     const nextLang: 'en-IN' | 'hi-IN' =
@@ -463,14 +492,17 @@ export function CallPanel({
 
   const isChecking = snapshot.phase === 'checking';
   const isActive = snapshot.phase === 'active';
+  const isSessionOpen = isActive || textSessionActive;
 
   useEffect(() => {
     onCallActiveChange?.(isActive || isChecking);
   }, [isActive, isChecking, onCallActiveChange]);
 
   useEffect(() => {
-    onTurnBusyChange?.(isActive && (turnStatus === 'Thinking' || turnStatus === 'Speaking'));
-  }, [isActive, turnStatus, onTurnBusyChange]);
+    onTurnBusyChange?.(
+      (isActive || textSessionActive) && (turnStatus === 'Thinking' || turnStatus === 'Speaking'),
+    );
+  }, [isActive, textSessionActive, turnStatus, onTurnBusyChange]);
 
   const statusBadgeText = serverProbe.checking
     ? 'Checking server...'
@@ -547,10 +579,10 @@ export function CallPanel({
           <button
             type="button"
             className="btn danger"
-            disabled={!isChecking && !isActive}
+            disabled={!isChecking && !isSessionOpen}
             onClick={handleEndCall}
           >
-            End Call
+            {isActive || isChecking ? 'End Call' : textSessionActive ? 'End Chat' : 'End Call'}
           </button>
           <button
             type="button"
@@ -632,7 +664,20 @@ export function CallPanel({
         )}
 
         <div className="transcript-section">
-          <h3>Conversation ({messages.length})</h3>
+          <div className="conversation-header-row">
+            <div>
+              <span className="eyebrow">Voice and text session</span>
+              <h3>Conversation ({messages.length})</h3>
+            </div>
+            <span className="badge ok">
+              {isActive
+                ? 'Voice + text active'
+                : textSessionActive
+                  ? 'Text chat active'
+                  : 'Text chat ready'}
+            </span>
+          </div>
+
           <div className="conversation-box">
             {messages.length === 0 ? (
               <div className="conversation-empty">
@@ -644,7 +689,9 @@ export function CallPanel({
                   </svg>
                 </span>
                 <p className="conversation-empty-title">No messages yet.</p>
-                <p className="muted small">Click Start Call to begin speaking with Aria.</p>
+                <p className="muted small">
+                  Click Start Call to speak with Aria, or type a message below.
+                </p>
               </div>
             ) : (
               <ul className="log-list">
@@ -687,6 +734,39 @@ export function CallPanel({
                 ))}
               </ul>
             )}
+
+            <div className="chat-composer">
+              <textarea
+                aria-label="Write a message to Aria"
+                rows={2}
+                placeholder="Write a message to Aria..."
+                value={draftText}
+                onChange={(ev) => setDraftText(ev.target.value)}
+                onKeyDown={(ev) => {
+                  if (
+                    ev.key === 'Enter' &&
+                    !ev.shiftKey &&
+                    !ev.nativeEvent.isComposing
+                  ) {
+                    ev.preventDefault();
+                    handleSendTypedMessage();
+                  }
+                }}
+              />
+              <div className="chat-composer-footer">
+                <span className="muted small">
+                  For order help, Aria may ask for your order ID and phone digits.
+                </span>
+                <button
+                  type="button"
+                  className="btn primary btn-sm"
+                  disabled={!draftText.trim() || turnStatus === 'Thinking'}
+                  onClick={handleSendTypedMessage}
+                >
+                  {turnStatus === 'Thinking' ? 'Sending...' : 'Send message'}
+                </button>
+              </div>
+            </div>
 
             <div className="latency-footer">
               {lastLatency ? (
@@ -741,7 +821,7 @@ export function CallPanel({
           ))}
         </div>
 
-        {lastCallRecord && !isActive && (
+        {lastCallRecord && !isSessionOpen && (
           <div className="orders-latest-record">
             <h3>Latest Call Record</h3>
             <CallRecordDetailCard record={lastCallRecord} />

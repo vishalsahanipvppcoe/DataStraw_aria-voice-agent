@@ -1283,3 +1283,106 @@ test('VoiceConversationController.exportCallSnapshot captures server events and 
   assert.ok(snapshot.transcript.some((m) => m.kind === 'error'));
   controller.endSession();
 });
+
+test('VoiceConversationController.sendTypedMessage works before Start Call (text-only) and mid-voice-call sharing transcript & tokens', async () => {
+  let micLaunchCount = 0;
+  let ttsSpokenCount = 0;
+  let ttsCancelledCount = 0;
+  let holdVoiceEnd: (() => void) | null = null;
+  const seenTokens: Array<string | undefined> = [];
+
+  const supervisor = new RecognitionSupervisor({
+    createRecognition: (h) => {
+      micLaunchCount += 1;
+      return {
+        start: () => h.onStart(),
+        stop: () => h.onEnd(),
+        abort: () => undefined,
+      };
+    },
+    onListeningChange: () => undefined,
+    onFinalTranscript: () => undefined,
+    onInterimTranscript: () => undefined,
+    onMicStatus: () => undefined,
+  });
+
+  const controller = new VoiceConversationController({
+    supervisor,
+    resumeDelayMs: 5,
+    getTtsDriverForText: () => ({
+      rate: 1.1,
+      warning: null,
+      driver: {
+        speakChunk: (text, handlers) => {
+          ttsSpokenCount += 1;
+          handlers.onStart();
+          if (text.includes('Processing')) {
+            holdVoiceEnd = handlers.onEnd;
+          } else {
+            handlers.onEnd();
+          }
+        },
+        cancel: () => {
+          ttsCancelledCount += 1;
+        },
+      },
+    }),
+    fetchImpl: async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        message: string;
+        sessionToken?: string;
+      };
+      seenTokens.push(body.sessionToken);
+      if (body.message.includes('ORD-103')) {
+        return Response.json({
+          ok: true,
+          reply: 'ORD-103 is Processing.',
+          model: 'gemini-3.1-flash-lite',
+          fallbackUsed: false,
+          serverLatencyMs: 25,
+          toolsUsed: ['get_order_details'],
+          verifiedOrderId: 'ORD-103',
+          sessionToken: 'tok-typed-1',
+        });
+      }
+      return Response.json({
+        ok: true,
+        reply: 'Shipping is free above 499 rupees.',
+        model: 'gemini-3.1-flash-lite',
+        fallbackUsed: false,
+        serverLatencyMs: 30,
+        sessionToken: 'tok-typed-2',
+      });
+    },
+    onStatusChange: () => undefined,
+    onMessagesChange: () => undefined,
+    onError: () => undefined,
+    onWarning: () => undefined,
+    onLatencyUpdate: () => undefined,
+  });
+
+  // 1) Pre-call typed message starts silent text session without opening mic or speaking TTS
+  const sentBeforeCall = await controller.sendTypedMessage('Check ORD-103 1177');
+  assert.strictEqual(sentBeforeCall, true);
+  assert.strictEqual(controller.isTextSessionActive(), true);
+  assert.strictEqual(controller.isVoiceEnabled(), false);
+  assert.strictEqual(micLaunchCount, 0);
+  assert.strictEqual(ttsSpokenCount, 0);
+  assert.strictEqual(controller.exportCallSnapshot().verifiedOrderId, 'ORD-103');
+  controller.endSession();
+
+  // 2) Typing mid-voice-call cancels active TTS, shares session token, and speaks reply
+  controller.startSession();
+  await new Promise((r) => setTimeout(r, 15));
+  await controller.handleFinalTranscript('Check ORD-103 1177', 100);
+  assert.strictEqual(supervisor.isSpeakingForBargeIn(), true);
+
+  const sentMidCall = await controller.sendTypedMessage('What is shipping fee?');
+  assert.strictEqual(sentMidCall, true);
+  assert.strictEqual(ttsCancelledCount, 1);
+  assert.strictEqual(seenTokens[2], 'tok-typed-1');
+  if (holdVoiceEnd) {
+    (holdVoiceEnd as () => void)();
+  }
+  controller.endSession();
+});
