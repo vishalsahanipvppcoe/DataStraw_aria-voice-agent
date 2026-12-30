@@ -1,4 +1,10 @@
 import { decideAutoRestart, mapSpeechError, splitIntoSentences } from '../speech/speechUtils.ts';
+import {
+  evaluateBargeInCandidate,
+  isPostTtsTailEcho,
+  POST_TTS_ECHO_WINDOW_MS,
+  type BargeInMode,
+} from '../speech/bargeInFilter.ts';
 import type { HumanHandoffRecord } from '../../shared/orderTools.ts';
 import {
   DEFAULT_VOICE_SETTINGS,
@@ -393,6 +399,7 @@ export interface RecognitionSupervisorCallbacks {
   onSpeechEnd?: () => void;
   onFinalTranscript: (transcript: string, speechEndAt: number | null) => void;
   onInterimTranscript: (transcript: string) => void;
+  onBargeIn?: (transcript: string) => void;
   onMicStatus: (statusMessage: string | null, isFatalError: boolean) => void;
   restartDelayMs?: number;
   maxRestarts?: number;
@@ -412,6 +419,12 @@ export class RecognitionSupervisor {
   private readonly callbacks: RecognitionSupervisorCallbacks;
   private callActive = false;
   private pausedForTts = false;
+  private speakingForBargeIn = false;
+  private activeAriaUtterance = '';
+  private bargeInMode: BargeInMode = 'smart';
+  private postTtsEchoGuardText = '';
+  private postTtsEchoUntilMs = 0;
+  private bargeInHandler: ((transcript: string) => void) | null = null;
   private instance: RecognitionInstanceLike | null = null;
   private consecutiveRestarts = 0;
   private lastErrorCode: string | null = null;
@@ -432,6 +445,10 @@ export class RecognitionSupervisor {
     return (this.callbacks.nowMs ?? (() => performance.now()))();
   }
 
+  setBargeInHandler(handler: ((transcript: string) => void) | null) {
+    this.bargeInHandler = handler;
+  }
+
   getRestartCount(): number {
     return this.consecutiveRestarts;
   }
@@ -440,9 +457,21 @@ export class RecognitionSupervisor {
     return this.pausedForTts;
   }
 
+  isSpeakingForBargeIn(): boolean {
+    return this.speakingForBargeIn;
+  }
+
+  isRecognitionRunning(): boolean {
+    return this.instance !== null && !this.pausedForTts;
+  }
+
   startCallListening(options?: { startPaused?: boolean }) {
     this.callActive = true;
     this.pausedForTts = options?.startPaused === true;
+    this.speakingForBargeIn = false;
+    this.activeAriaUtterance = '';
+    this.postTtsEchoGuardText = '';
+    this.postTtsEchoUntilMs = 0;
     this.consecutiveRestarts = 0;
     this.lastErrorCode = null;
     this.clearUtteranceBuffer();
@@ -452,11 +481,52 @@ export class RecognitionSupervisor {
     }
   }
 
+  /**
+   * Keeps Chrome SpeechRecognition active while Aria speaks so genuine customer
+   * interruptions trigger barge-in while noise and speaker echo are filtered.
+   */
+  beginSpeaking(ariaText: string, mode: BargeInMode = 'smart') {
+    if (!this.callActive) {
+      return;
+    }
+    this.pausedForTts = false;
+    this.speakingForBargeIn = true;
+    this.activeAriaUtterance = ariaText;
+    this.bargeInMode = mode;
+    this.postTtsEchoGuardText = '';
+    this.postTtsEchoUntilMs = 0;
+    this.lastErrorCode = null;
+    this.clearRestartTimer();
+    this.clearUtteranceBuffer();
+    if (!this.instance) {
+      this.launch();
+    }
+  }
+
+  /**
+   * Transitions smoothly from Aria's TTS playback back to normal listening
+   * while briefly dropping multi-word trailing speaker echo.
+   */
+  finishSpeakingNormally(ariaText: string) {
+    if (!this.callActive) {
+      return;
+    }
+    this.speakingForBargeIn = false;
+    this.activeAriaUtterance = '';
+    this.postTtsEchoGuardText = ariaText;
+    this.postTtsEchoUntilMs = this.now() + POST_TTS_ECHO_WINDOW_MS;
+    this.clearUtteranceBuffer();
+  }
+
   pauseForTts() {
     if (!this.callActive) {
       return;
     }
     this.pausedForTts = true;
+    this.speakingForBargeIn = false;
+    this.activeAriaUtterance = '';
+    this.postTtsEchoGuardText = '';
+    this.postTtsEchoUntilMs = 0;
     this.clearRestartTimer();
     this.clearUtteranceBuffer();
     const current = this.instance;
@@ -476,6 +546,8 @@ export class RecognitionSupervisor {
       return;
     }
     this.pausedForTts = false;
+    this.speakingForBargeIn = false;
+    this.activeAriaUtterance = '';
     this.lastErrorCode = null;
     this.clearUtteranceBuffer();
     if (!this.instance) {
@@ -491,13 +563,24 @@ export class RecognitionSupervisor {
     if (!this.callActive || this.pausedForTts) {
       return;
     }
+    const wasSpeaking = this.speakingForBargeIn;
+    const ariaText = this.activeAriaUtterance;
+    const mode = this.bargeInMode;
     this.pauseForTts();
-    this.resumeAfterTts();
+    if (wasSpeaking) {
+      this.beginSpeaking(ariaText, mode);
+    } else {
+      this.resumeAfterTts();
+    }
   }
 
   stopAll() {
     this.callActive = false;
     this.pausedForTts = false;
+    this.speakingForBargeIn = false;
+    this.activeAriaUtterance = '';
+    this.postTtsEchoGuardText = '';
+    this.postTtsEchoUntilMs = 0;
     this.clearRestartTimer();
     this.clearUtteranceBuffer();
     const current = this.instance;
@@ -621,6 +704,31 @@ export class RecognitionSupervisor {
           return;
         }
         const trimmed = transcript.trim();
+        if (this.speakingForBargeIn) {
+          if (!trimmed) {
+            return;
+          }
+          const decision = evaluateBargeInCandidate(
+            trimmed,
+            this.activeAriaUtterance,
+            this.bargeInMode,
+          );
+          if (!decision.shouldInterrupt) {
+            return;
+          }
+          this.speakingForBargeIn = false;
+          this.activeAriaUtterance = '';
+          this.postTtsEchoGuardText = '';
+          this.postTtsEchoUntilMs = 0;
+          (this.bargeInHandler ?? this.callbacks.onBargeIn)?.(trimmed);
+        } else if (
+          trimmed &&
+          this.now() <= this.postTtsEchoUntilMs &&
+          isPostTtsTailEcho(trimmed, this.postTtsEchoGuardText)
+        ) {
+          return;
+        }
+
         if (trimmed && trimmed !== this.lastInterimNormalized) {
           const t = this.now();
           this.lastInterimNormalized = trimmed;
@@ -640,6 +748,28 @@ export class RecognitionSupervisor {
         if (!trimmed) {
           return;
         }
+        if (this.speakingForBargeIn) {
+          const decision = evaluateBargeInCandidate(
+            trimmed,
+            this.activeAriaUtterance,
+            this.bargeInMode,
+          );
+          if (!decision.shouldInterrupt) {
+            return;
+          }
+          this.speakingForBargeIn = false;
+          this.activeAriaUtterance = '';
+          this.postTtsEchoGuardText = '';
+          this.postTtsEchoUntilMs = 0;
+          (this.bargeInHandler ?? this.callbacks.onBargeIn)?.(trimmed);
+        } else if (this.now() <= this.postTtsEchoUntilMs) {
+          if (isPostTtsTailEcho(trimmed, this.postTtsEchoGuardText)) {
+            return;
+          }
+          this.postTtsEchoUntilMs = 0;
+          this.postTtsEchoGuardText = '';
+        }
+
         const t = this.now();
         this.consecutiveRestarts = 0;
         this.lastErrorCode = null;
@@ -689,6 +819,23 @@ export class RecognitionSupervisor {
         if (this.pendingFinalParts.length === 0 && !this.lastInterimNormalized) {
           this.lastSpeechActivityAt = null;
           this.utteranceStartedAt = null;
+        }
+
+        // Silence/aborted restarts while Aria is speaking for barge-in must not
+        // exhaust the fatal restart limit across a multi-turn call.
+        if (
+          this.speakingForBargeIn &&
+          (!this.lastErrorCode ||
+            this.lastErrorCode === 'no-speech' ||
+            this.lastErrorCode === 'aborted')
+        ) {
+          this.clearRestartTimer();
+          this.restartTimer = globalThis.setTimeout(() => {
+            if (this.callActive && !this.pausedForTts) {
+              this.launch();
+            }
+          }, this.callbacks.restartDelayMs ?? 200);
+          return;
         }
 
         const decision = decideAutoRestart({
@@ -777,11 +924,12 @@ export interface VoiceConversationCallbacks {
   getLocallyCancelledOrderIds?: () => string[];
   onOrderCancelled?: (orderId: string) => void;
   getVoiceSettings?: () => VoiceSettings;
+  bargeInMode?: BargeInMode;
 }
 
 /**
  * Coordinates one full voice call: fixed greeting, turn history (<=10),
- * browser timeout, TTS watchdog, latency measurement, and clean End Call abort.
+ * browser timeout, TTS watchdog, latency measurement, barge-in, and clean End Call abort.
  */
 export class VoiceConversationController {
   private readonly cb: VoiceConversationCallbacks;
@@ -808,6 +956,29 @@ export class VoiceConversationController {
 
   constructor(cb: VoiceConversationCallbacks) {
     this.cb = cb;
+    this.cb.supervisor.setBargeInHandler(() => {
+      this.handleBargeIn();
+    });
+  }
+
+  /**
+   * Stops Aria's current TTS output immediately when genuine user speech interrupts
+   * and puts the call back into Listening while preserving the customer's words.
+   */
+  handleBargeIn() {
+    if (!this.active) {
+      return;
+    }
+    this.processingTurn = false;
+    if (this.resumeTimer !== null) {
+      globalThis.clearTimeout(this.resumeTimer);
+      this.resumeTimer = null;
+    }
+    if (this.activeTts) {
+      this.activeTts.cancel();
+      this.activeTts = null;
+    }
+    this.cb.onStatusChange('Listening');
   }
 
   isActive(): boolean {
@@ -1190,7 +1361,7 @@ export class VoiceConversationController {
       return;
     }
 
-    this.cb.supervisor.pauseForTts();
+    this.cb.supervisor.beginSpeaking(text, this.cb.bargeInMode ?? 'smart');
     this.cb.onStatusChange('Speaking');
 
     let completed = false;
@@ -1228,8 +1399,13 @@ export class VoiceConversationController {
             'Speech synthesis took too long without finishing; microphone listening resumed.',
           );
         }
+        this.cb.supervisor.finishSpeakingNormally(text);
         this.processingTurn = false;
-        this.scheduleResume(myGen);
+        if (this.cb.supervisor.isRecognitionRunning()) {
+          this.cb.onStatusChange('Listening');
+        } else {
+          this.scheduleResume(myGen);
+        }
       },
     });
 

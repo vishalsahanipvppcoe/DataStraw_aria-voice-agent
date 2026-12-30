@@ -497,8 +497,9 @@ export function CallPanel({
             <h2>Aria — Aura Skincare Voice Support</h2>
             <p className="muted">
               Click Start Call and speak naturally. Language mic mode ({voiceSettings.language} →{' '}
-              {voiceSettings.language === 'Hindi' ? 'hi-IN' : 'en-IN'}) locks per call; temporary
-              echo guard pauses the mic while Aria speaks (barge-in is scheduled for Task 2.5).
+              {voiceSettings.language === 'Hindi' ? 'hi-IN' : 'en-IN'}) starts per call (use the
+              Mic toggle to flip EN/HI mid-call); barge-in lets you interrupt Aria while filtering
+              brief noise and speaker echo.
             </p>
           </div>
           <div className="server-status-group">
