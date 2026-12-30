@@ -126,7 +126,7 @@ export async function requestChatReply(params: {
       error:
         typeof data.error === 'string' && data.error.trim()
           ? data.error
-          : `Chat request failed (HTTP ${response.status}).`,
+          : "Aria couldn't complete that reply just now. Please try speaking again.",
     };
   } catch {
     if (params.signal?.aborted) {
@@ -631,6 +631,7 @@ export class RecognitionSupervisor {
 export interface ConversationMessage {
   id: number;
   speaker: 'customer' | 'aria';
+  kind?: 'greeting' | 'reply' | 'error';
   text: string;
   timestamp: string;
   model?: string;
@@ -716,7 +717,7 @@ export class VoiceConversationController {
     this.cb.onMessagesChange([]);
     this.cb.onSessionMetaChange?.({ verifiedOrderId: null, toolsUsed: [] });
 
-    this.addMessage('aria', FIXED_GREETING_TEXT);
+    this.addMessage('aria', FIXED_GREETING_TEXT, { kind: 'greeting' });
     this.history.push({ role: 'model', text: FIXED_GREETING_TEXT });
 
     // Arm supervisor paused while fixed greeting speaks, then resume listening cleanly.
@@ -749,18 +750,26 @@ export class VoiceConversationController {
     const abortController = new AbortController();
     this.inFlightAbort = abortController;
 
-    const outcome = await requestChatReply({
-      message: trimmed,
-      history: recentHistory,
-      callSessionId: this.callSessionId,
-      sessionToken: this.sessionToken,
-      signal: abortController.signal,
-      timeoutMs: this.cb.chatTimeoutMs,
-      fetchImpl: this.cb.fetchImpl,
-    });
-
-    if (this.inFlightAbort === abortController) {
-      this.inFlightAbort = null;
+    let outcome: ChatApiOutcome;
+    try {
+      outcome = await requestChatReply({
+        message: trimmed,
+        history: recentHistory,
+        callSessionId: this.callSessionId,
+        sessionToken: this.sessionToken,
+        signal: abortController.signal,
+        timeoutMs: this.cb.chatTimeoutMs,
+        fetchImpl: this.cb.fetchImpl,
+      });
+    } catch {
+      outcome = {
+        ok: false,
+        error: "Aria couldn't complete that reply just now. Please try speaking again.",
+      };
+    } finally {
+      if (this.inFlightAbort === abortController) {
+        this.inFlightAbort = null;
+      }
     }
 
     if (!this.active || this.generation !== myGen) {
@@ -771,6 +780,7 @@ export class VoiceConversationController {
     if (!outcome.ok) {
       this.processingTurn = false;
       if (!outcome.cancelled) {
+        this.addMessage('aria', outcome.error, { kind: 'error' });
         this.cb.onError(outcome.error);
         this.speakReply(myGen, FIXED_ERROR_SPEECH, null, null);
         return;
@@ -842,11 +852,17 @@ export class VoiceConversationController {
   private addMessage(
     speaker: 'customer' | 'aria',
     text: string,
-    meta?: { model?: string; serverLatencyMs?: number; totalLatencyMs?: number },
+    meta?: {
+      kind?: 'greeting' | 'reply' | 'error';
+      model?: string;
+      serverLatencyMs?: number;
+      totalLatencyMs?: number;
+    },
   ) {
     const entry: ConversationMessage = {
       id: this.nextMsgId++,
       speaker,
+      ...(meta?.kind ? { kind: meta.kind } : {}),
       text,
       timestamp: new Date().toLocaleTimeString('en-IN', { hour12: false }),
       model: meta?.model,
@@ -887,6 +903,7 @@ export class VoiceConversationController {
     const msgId = this.nextMsgId;
     if (serverMeta) {
       this.addMessage('aria', text, {
+        kind: 'reply',
         model: serverMeta.model,
         serverLatencyMs: serverMeta.serverLatencyMs,
       });

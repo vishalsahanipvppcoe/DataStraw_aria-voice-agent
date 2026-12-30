@@ -260,3 +260,74 @@ test('handleChatRequest returns friendly errors without model names when both mo
   assert.strictEqual(rateLimited.httpStatus, 429);
   assert.strictEqual(rateLimited.body.ok, false);
 });
+
+test('Failed secondTurn after mismatch does not advance failedAttempts and server logs exclude secrets and customer text', async () => {
+  const originalWarn = console.warn;
+  const warnings: unknown[][] = [];
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args);
+  };
+
+  try {
+    let callCount = 0;
+    const mockFetch: typeof fetch = async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        return Response.json({
+          candidates: [
+            {
+              content: {
+                role: 'model',
+                parts: [
+                  {
+                    functionCall: {
+                      name: 'get_order_details',
+                      args: { order_id: 'ORD-103', phone_last4: '1111' },
+                    },
+                    thoughtSignature: 'sig-1',
+                  },
+                ],
+              },
+            },
+          ],
+        });
+      }
+      // secondTurn fails on both primary and backup
+      return new Response('upstream failure', { status: 503 });
+    };
+
+    const initialToken = signSessionToken(
+      { callSessionId: 'call-fail-turn', verifiedOrderId: null, failedAttempts: 1 },
+      'secret-key-never-log',
+      Date.now(),
+    );
+
+    const result = await handleChatRequest({
+      rawBody: {
+        message: 'Secret customer phrase ORD-103 1111',
+        history: [],
+        callSessionId: 'call-fail-turn',
+        sessionToken: initialToken,
+      },
+      apiKey: 'secret-key-never-log',
+      fetchImpl: mockFetch,
+    });
+
+    assert.strictEqual(result.httpStatus, 503);
+    assert.strictEqual(result.body.ok, false);
+    assert.strictEqual('sessionToken' in result.body, false);
+
+    // Original token remains at failedAttempts === 1 (not 2)
+    const tokenAfter = verifySessionToken(initialToken, 'call-fail-turn', 'secret-key-never-log');
+    assert.strictEqual(tokenAfter?.failedAttempts, 1);
+
+    // Server logs include status code & timing, never API key or customer text
+    const serializedLogs = JSON.stringify(warnings);
+    assert.ok(serializedLogs.includes('503'));
+    assert.ok(serializedLogs.includes('serverLatencyMs'));
+    assert.ok(!serializedLogs.includes('secret-key-never-log'));
+    assert.ok(!serializedLogs.includes('Secret customer phrase'));
+  } finally {
+    console.warn = originalWarn;
+  }
+});

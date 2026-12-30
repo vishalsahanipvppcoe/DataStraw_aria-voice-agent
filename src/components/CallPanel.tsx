@@ -446,9 +446,17 @@ export function CallPanel() {
           ) : (
             <ul className="log-list">
               {messages.map((msg) => (
-                <li key={msg.id}>
+                <li key={msg.id} className={msg.kind === 'error' ? 'msg-error' : undefined}>
                   <span className="mono">[{msg.timestamp}]</span>{' '}
-                  <strong>{msg.speaker === 'aria' ? 'Aria' : 'Customer'}:</strong> {msg.text}
+                  <strong>
+                    {msg.speaker === 'aria'
+                      ? msg.kind === 'error'
+                        ? 'Aria (Error)'
+                        : 'Aria'
+                      : 'Customer'}
+                    :
+                  </strong>{' '}
+                  {msg.text}
                   {msg.model && (
                     <span className="muted small">
                       {' '}

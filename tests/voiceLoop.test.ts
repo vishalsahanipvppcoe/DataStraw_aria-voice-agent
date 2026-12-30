@@ -311,7 +311,7 @@ test('End Call during Speaking cancels active TTS playback immediately', async (
 
 test('After a failed /api/chat reply, call remains active and resumes Listening for the next turn', async () => {
   let currentStatus: string = 'Idle';
-  let lastError: string | null = null;
+  let lastError = null as string | null;
   let turnCount = 0;
   const spokenTexts: string[] = [];
   const seenSessionTokens: Array<string | undefined> = [];
@@ -641,4 +641,125 @@ test('End Call during settle wait discards buffered speech and never calls /api/
   await new Promise((r) => setTimeout(r, 60));
 
   assert.strictEqual(fetchCalled, false);
+});
+
+test('Failed turn saves short friendly error in transcript format, preserves sessionToken, and keeps entry after next turn', async () => {
+  let latestMessages: Array<{
+    speaker: 'customer' | 'aria';
+    kind?: 'greeting' | 'reply' | 'error';
+    text: string;
+  }> = [];
+  let lastError = null as string | null;
+  let turnNumber = 0;
+  const sentHistories: Array<Array<{ role: string; text: string }>> = [];
+  const sentTokens: Array<string | null | undefined> = [];
+
+  const supervisor = new RecognitionSupervisor({
+    createRecognition: (h) => ({
+      start: () => h.onStart(),
+      stop: () => h.onEnd(),
+      abort: () => undefined,
+    }),
+    onListeningChange: () => undefined,
+    onFinalTranscript: () => undefined,
+    onInterimTranscript: () => undefined,
+    onMicStatus: () => undefined,
+  });
+
+  const controller = new VoiceConversationController({
+    supervisor,
+    resumeDelayMs: 5,
+    getTtsDriverForText: () => ({
+      rate: 1.0,
+      warning: null,
+      // No approved voice on turn 2 simulates missing-voice edge case too
+      driver:
+        turnNumber === 2
+          ? null
+          : {
+              speakChunk: (_text, handlers) => {
+                handlers.onStart();
+                handlers.onEnd();
+              },
+              cancel: () => undefined,
+            },
+    }),
+    fetchImpl: async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        history?: Array<{ role: string; text: string }>;
+        sessionToken?: string;
+      };
+      sentHistories.push(body.history ?? []);
+      sentTokens.push(body.sessionToken);
+      turnNumber += 1;
+
+      if (turnNumber === 1) {
+        return Response.json({
+          ok: true,
+          reply: 'Please share your order ID and last 4 phone digits.',
+          model: 'gemini-3.1-flash-lite',
+          fallbackUsed: false,
+          serverLatencyMs: 250,
+          sessionToken: 'token-after-turn-1',
+        });
+      }
+      if (turnNumber === 2) {
+        return new Response('Bad Gateway', { status: 502, headers: { 'Content-Type': 'application/json' } });
+      }
+      return Response.json({
+        ok: true,
+        reply: 'Thank you, I will check that now.',
+        model: 'gemini-3.1-flash-lite',
+        fallbackUsed: false,
+        serverLatencyMs: 210,
+        sessionToken: 'token-after-turn-3',
+      });
+    },
+    onStatusChange: () => undefined,
+    onMessagesChange: (msgs) => {
+      latestMessages = msgs;
+    },
+    onError: (err) => {
+      lastError = err;
+    },
+    onWarning: () => undefined,
+    onLatencyUpdate: () => undefined,
+  });
+
+  controller.startSession();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Turn 1 succeeds and establishes sessionToken
+  await controller.handleFinalTranscript('Where is my order?', 100);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(controller.getSessionToken(), 'token-after-turn-1');
+
+  // Turn 2 fails (HTTP 502 without JSON body) and has no TTS driver
+  await controller.handleFinalTranscript('ORD-103 digits 1177', 200);
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.strictEqual(controller.getSessionToken(), 'token-after-turn-1');
+  const capturedError = lastError ?? '';
+  assert.ok(capturedError.length > 0);
+  assert.ok(!capturedError.includes('502'));
+
+  const errorEntry = latestMessages.find((m) => m.kind === 'error');
+  assert.ok(errorEntry);
+  assert.strictEqual(errorEntry.speaker, 'aria');
+  assert.ok(!errorEntry.text.includes('502'));
+  assert.ok(!errorEntry.text.includes('gemini-'));
+
+  // Turn 3 clears top chatError banner, sends unchanged token-after-turn-1, omits failed turn from Gemini history,
+  // and keeps the error entry visibly preserved in the call transcript
+  await controller.handleFinalTranscript('ORD-103 digits 1177', 300);
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.strictEqual(lastError, null);
+  assert.strictEqual(sentTokens[2], 'token-after-turn-1');
+  assert.strictEqual(
+    sentHistories[2].some((t) => t.text.includes("couldn't complete")),
+    false,
+  );
+  assert.strictEqual(latestMessages.filter((m) => m.kind === 'error').length, 1);
+  controller.endSession();
 });

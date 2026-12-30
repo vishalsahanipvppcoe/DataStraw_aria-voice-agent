@@ -307,3 +307,10 @@ select {
 .transcript-section {
   margin-top: 0.75rem;
 }
+
+.log-list li.msg-error {
+  color: #991b1b;
+  background: #fef2f2;
+  padding: 0.3rem 0.45rem;
+  border-radius: 4px;
+}

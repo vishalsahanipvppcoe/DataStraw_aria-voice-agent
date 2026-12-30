@@ -439,6 +439,11 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
 
   const validation = validateChatRequest(options.rawBody, options.rawByteLength ?? 0);
   if (!validation.ok) {
+    console.warn('[api/chat] request failed', {
+      httpStatus: 400,
+      serverLatencyMs: Math.max(0, Math.round(nowFn() - startPerfMs)),
+      stage: 'validation',
+    });
     return {
       httpStatus: 400,
       body: { ok: false, error: validation.error },
@@ -447,6 +452,11 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
 
   const apiKey = options.apiKey?.trim() ?? '';
   if (!apiKey) {
+    console.warn('[api/chat] request failed', {
+      httpStatus: 503,
+      serverLatencyMs: Math.max(0, Math.round(nowFn() - startPerfMs)),
+      stage: 'missing_api_key',
+    });
     return {
       httpStatus: 503,
       body: { ok: false, error: 'GEMINI_API_KEY is not configured on the server.' },
@@ -504,8 +514,15 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
   if (!firstTurn.ok) {
     const isAuth = firstTurn.status === 401 || firstTurn.status === 403;
     const is429 = firstTurn.status === 429;
+    const httpStatus = is429 ? 429 : 503;
+    console.warn('[api/chat] request failed', {
+      httpStatus,
+      upstreamStatus: firstTurn.status,
+      serverLatencyMs: Math.max(0, Math.round(nowFn() - startPerfMs)),
+      stage: 'first_turn',
+    });
     return {
-      httpStatus: is429 ? 429 : 503,
+      httpStatus,
       body: {
         ok: false,
         error: isAuth
@@ -635,8 +652,15 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
 
   if (!secondTurn.ok || secondTurn.result.kind !== 'text') {
     const is429 = !secondTurn.ok && secondTurn.status === 429;
+    const httpStatus = is429 ? 429 : 503;
+    console.warn('[api/chat] request failed', {
+      httpStatus,
+      upstreamStatus: !secondTurn.ok ? secondTurn.status : 502,
+      serverLatencyMs: Math.max(0, Math.round(nowFn() - startPerfMs)),
+      stage: 'second_turn',
+    });
     return {
-      httpStatus: is429 ? 429 : 503,
+      httpStatus,
       body: {
         ok: false,
         error: is429
