@@ -872,6 +872,7 @@ export class VoiceConversationController {
           tone: liveSettings.tone,
           replyLength: liveSettings.replyLength,
           language: liveSettings.language,
+          customInstructions: liveSettings.customInstructions,
         },
         signal: abortController.signal,
         timeoutMs: this.cb.chatTimeoutMs,

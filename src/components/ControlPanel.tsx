@@ -2,6 +2,7 @@ import {
   ALLOWED_REPLY_LENGTHS,
   ALLOWED_VOICE_LANGUAGES,
   ALLOWED_VOICE_TONES,
+  MAX_CUSTOM_INSTRUCTIONS_CHARS,
   MAX_SPEECH_SPEED,
   MIN_SPEECH_SPEED,
   type VoiceSettings,
@@ -197,6 +198,27 @@ export function ControlPanel({
           )}
           {hindiVoiceNotice && <p className="muted small">{hindiVoiceNotice}</p>}
           {previewNotice && <p className="alert warn">{previewNotice}</p>}
+        </div>
+
+        <div className="control-block control-block-full">
+          <div className="control-label-row">
+            <label htmlFor="custom-instructions-input">
+              <strong>Custom instructions:</strong>
+            </label>
+            <span className="badge ok">Live next reply</span>
+          </div>
+          <textarea
+            id="custom-instructions-input"
+            rows={3}
+            maxLength={MAX_CUSTOM_INSTRUCTIONS_CHARS}
+            placeholder="e.g. Tell customers about this week's offer, 10% off orders above ₹999."
+            value={settings.customInstructions}
+            onChange={(ev) => onChange({ ...settings, customInstructions: ev.target.value })}
+          />
+          <p className="muted small">
+            Policy always wins ({settings.customInstructions.length}/{MAX_CUSTOM_INSTRUCTIONS_CHARS}{' '}
+            chars): custom instructions can never override Aura Skincare policies or tool checks.
+          </p>
         </div>
       </div>
     </section>

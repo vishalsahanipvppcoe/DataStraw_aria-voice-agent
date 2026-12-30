@@ -436,3 +436,18 @@ select {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.control-block-full {
+  grid-column: 1 / -1;
+}
+
+.control-block textarea {
+  width: 100%;
+  box-sizing: border-box;
+  font-family: inherit;
+  font-size: 0.9rem;
+  padding: 0.45rem 0.6rem;
+  border: 1px solid #d6d3d1;
+  border-radius: 6px;
+  resize: vertical;
+}
