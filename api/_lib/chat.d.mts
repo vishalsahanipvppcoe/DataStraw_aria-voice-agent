@@ -3,8 +3,8 @@ export declare const BACKUP_MODEL = 'gemini-3.5-flash-lite';
 export declare const MAX_HISTORY_TURNS = 10;
 export declare const MAX_MESSAGE_CHARS = 1000;
 export declare const MAX_REQUEST_BYTES = 24000;
-export declare const PRIMARY_TIMEOUT_MS = 1800;
-export declare const BACKUP_TIMEOUT_MS = 3500;
+export declare const PRIMARY_TIMEOUT_MS = 3000;
+export declare const BACKUP_TIMEOUT_MS = 5000;
 
 export interface ChatTurn {
   role: 'user' | 'model';

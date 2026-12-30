@@ -2,8 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   BACKUP_MODEL,
+  BACKUP_TIMEOUT_MS,
   MAX_HISTORY_TURNS,
   PRIMARY_MODEL,
+  PRIMARY_TIMEOUT_MS,
   handleChatRequest,
   validateChatRequest,
 } from '../api/_lib/chat.mjs';
@@ -108,7 +110,10 @@ test('handleChatRequest fails over to backup model when primary times out', asyn
   }
 });
 
-test('handleChatRequest returns 503 or 429 cleanly when both primary and backup models fail', async () => {
+test('handleChatRequest uses 3000/5000 ms timeouts and returns friendly errors without model names', async () => {
+  assert.strictEqual(PRIMARY_TIMEOUT_MS, 3000);
+  assert.strictEqual(BACKUP_TIMEOUT_MS, 5000);
+
   const mock500: typeof fetch = async () => new Response('fail', { status: 500 });
   const bothDown = await handleChatRequest({
     rawBody: { message: 'Hello' },
@@ -117,6 +122,11 @@ test('handleChatRequest returns 503 or 429 cleanly when both primary and backup 
   });
   assert.strictEqual(bothDown.httpStatus, 503);
   assert.strictEqual(bothDown.body.ok, false);
+  if (!bothDown.body.ok) {
+    assert.ok(!bothDown.body.error.includes('gemini-'));
+    assert.ok(!bothDown.body.error.includes('3000'));
+    assert.ok(!bothDown.body.error.includes('5000'));
+  }
 
   const mock429: typeof fetch = async () => new Response('quota', { status: 429 });
   const rateLimited = await handleChatRequest({
@@ -126,4 +136,7 @@ test('handleChatRequest returns 503 or 429 cleanly when both primary and backup 
   });
   assert.strictEqual(rateLimited.httpStatus, 429);
   assert.strictEqual(rateLimited.body.ok, false);
+  if (!rateLimited.body.ok) {
+    assert.ok(!rateLimited.body.error.includes('gemini-'));
+  }
 });

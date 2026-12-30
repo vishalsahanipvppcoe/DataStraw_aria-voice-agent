@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  BROWSER_CHAT_TIMEOUT_MS,
   RecognitionSupervisor,
   VoiceConversationController,
   capConversationHistory,
@@ -61,7 +62,9 @@ test('capConversationHistory keeps at most the last 10 turns', () => {
   assert.strictEqual(capped[9].text, 'msg-14');
 });
 
-test('requestChatReply aborts on browser-side timeout without hanging', async () => {
+test('requestChatReply aborts on browser-side timeout (10500ms default) with friendly message', async () => {
+  assert.strictEqual(BROWSER_CHAT_TIMEOUT_MS, 10500);
+
   const hangingFetch: typeof fetch = (_input, init) =>
     new Promise((_resolve, reject) => {
       init?.signal?.addEventListener('abort', () => {
@@ -81,7 +84,8 @@ test('requestChatReply aborts on browser-side timeout without hanging', async ()
   assert.strictEqual(outcome.ok, false);
   if (!outcome.ok) {
     assert.strictEqual(outcome.cancelled, undefined);
-    assert.match(outcome.error, /timed out/i);
+    assert.match(outcome.error, /too long/i);
+    assert.ok(!outcome.error.includes('ms'));
   }
 });
 
@@ -299,4 +303,83 @@ test('End Call during Speaking cancels active TTS playback immediately', async (
   controller.endSession();
   assert.strictEqual(ttsCancelled, true);
   assert.strictEqual(controller.isActive(), false);
+});
+
+test('After a failed /api/chat reply, call remains active and resumes Listening for the next turn', async () => {
+  let currentStatus: string = 'Idle';
+  let lastError: string | null = null;
+  let turnCount = 0;
+
+  const supervisor = new RecognitionSupervisor({
+    createRecognition: (h) => ({
+      start: () => h.onStart(),
+      stop: () => h.onEnd(),
+      abort: () => undefined,
+    }),
+    onListeningChange: () => undefined,
+    onFinalTranscript: () => undefined,
+    onInterimTranscript: () => undefined,
+    onMicStatus: () => undefined,
+  });
+
+  const controller = new VoiceConversationController({
+    supervisor,
+    resumeDelayMs: 5,
+    getTtsDriverForText: () => ({
+      rate: 1.0,
+      warning: null,
+      driver: {
+        speakChunk: (_text, handlers) => {
+          handlers.onStart();
+          handlers.onEnd();
+        },
+        cancel: () => undefined,
+      },
+    }),
+    fetchImpl: async () => {
+      turnCount += 1;
+      if (turnCount === 1) {
+        return Response.json(
+          { ok: false, error: "Aria couldn't reach the AI service just now. Please try speaking again." },
+          { status: 503 },
+        );
+      }
+      return Response.json({
+        ok: true,
+        reply: 'I support Aura Skincare!',
+        model: 'gemini-3.1-flash-lite',
+        fallbackUsed: false,
+        serverLatencyMs: 320,
+      });
+    },
+    onStatusChange: (status) => {
+      currentStatus = status;
+    },
+    onMessagesChange: () => undefined,
+    onError: (err) => {
+      lastError = err;
+    },
+    onWarning: () => undefined,
+    onLatencyUpdate: () => undefined,
+  });
+
+  controller.startSession();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(currentStatus, 'Listening');
+
+  // Turn 1 fails -> call MUST stay active and resume Listening
+  await controller.handleFinalTranscript('What brand?', 100);
+  assert.match(lastError ?? '', /couldn't reach/i);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(controller.isActive(), true);
+  assert.strictEqual(supervisor.isPausedForTts(), false);
+  assert.strictEqual(currentStatus, 'Listening');
+
+  // Turn 2 succeeds after recovery
+  await controller.handleFinalTranscript('What brand?', 200);
+  assert.strictEqual(lastError, null);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(controller.isActive(), true);
+  assert.strictEqual(currentStatus, 'Listening');
+  controller.endSession();
 });

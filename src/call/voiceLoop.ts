@@ -3,7 +3,7 @@ import { decideAutoRestart, mapSpeechError, splitIntoSentences } from '../speech
 export const FIXED_GREETING_TEXT =
   "Hello! I'm Aria from Aura Skincare support. How can I help you today?";
 
-export const BROWSER_CHAT_TIMEOUT_MS = 8000;
+export const BROWSER_CHAT_TIMEOUT_MS = 10500;
 export const MAX_CLIENT_HISTORY_TURNS = 10;
 export const POST_TTS_RESUME_DELAY_MS = 300;
 export const DEFAULT_STT_LANG = 'en-IN';
@@ -115,7 +115,7 @@ export async function requestChatReply(params: {
     if (timedOut) {
       return {
         ok: false,
-        error: `Aria took too long to respond (timed out after ${timeoutMs} ms). Please try again.`,
+        error: 'Aria took too long to respond. Please try speaking again.',
       };
     }
     return {

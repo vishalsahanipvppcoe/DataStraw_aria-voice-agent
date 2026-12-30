@@ -4,8 +4,8 @@ export const ALLOWED_MODELS = new Set([PRIMARY_MODEL, BACKUP_MODEL]);
 export const MAX_HISTORY_TURNS = 10;
 export const MAX_MESSAGE_CHARS = 1000;
 export const MAX_REQUEST_BYTES = 24000;
-export const PRIMARY_TIMEOUT_MS = 1800;
-export const BACKUP_TIMEOUT_MS = 3500;
+export const PRIMARY_TIMEOUT_MS = 3000;
+export const BACKUP_TIMEOUT_MS = 5000;
 
 export const ARIA_TASK22_SYSTEM_PROMPT = `You are Aria, a warm, clear, and brief customer support specialist for Aura Skincare.
 Keep replies natural for voice: 1 to 3 short sentences, plain conversational text without markdown, bullet points, or emojis.
@@ -238,6 +238,7 @@ export async function handleChatRequest(options) {
   const primaryTimeoutMs = options.primaryTimeoutMs ?? PRIMARY_TIMEOUT_MS;
   const backupTimeoutMs = options.backupTimeoutMs ?? BACKUP_TIMEOUT_MS;
 
+  const primaryStartMs = nowFn();
   const primaryResult = await callGeminiModel({
     model: primaryModel,
     apiKey,
@@ -246,6 +247,7 @@ export async function handleChatRequest(options) {
     timeoutMs: primaryTimeoutMs,
     fetchImpl,
   });
+  const primaryMs = Math.max(0, Math.round(nowFn() - primaryStartMs));
 
   if (primaryResult.ok) {
     return {
@@ -261,26 +263,36 @@ export async function handleChatRequest(options) {
   }
 
   if (primaryResult.status === 401 || primaryResult.status === 403) {
+    console.warn('[api/chat] auth failure', {
+      primaryModel,
+      primaryStatus: primaryResult.status,
+      primaryMs,
+    });
     return {
       httpStatus: 503,
       body: {
         ok: false,
-        error: 'Gemini API authentication failed. Check server GEMINI_API_KEY.',
+        error: 'Server AI configuration needs attention. Please try again later.',
       },
     };
   }
 
   if (validation.value.disableFallback) {
+    console.warn('[api/chat] single-model check failed', {
+      primaryModel,
+      primaryStatus: primaryResult.status,
+      primaryMs,
+    });
     return {
       httpStatus: primaryResult.status === 429 ? 429 : 503,
       body: {
         ok: false,
-        model: primaryModel,
-        error: `Model ${primaryModel} failed: ${primaryResult.error}`,
+        error: 'Aria could not reach the AI service right now. Please try again.',
       },
     };
   }
 
+  const backupStartMs = nowFn();
   const backupResult = await callGeminiModel({
     model: backupModel,
     apiKey,
@@ -289,8 +301,16 @@ export async function handleChatRequest(options) {
     timeoutMs: backupTimeoutMs,
     fetchImpl,
   });
+  const backupMs = Math.max(0, Math.round(nowFn() - backupStartMs));
 
   if (backupResult.ok) {
+    console.warn('[api/chat] primary failed; backup succeeded', {
+      primaryModel,
+      primaryStatus: primaryResult.status,
+      primaryMs,
+      backupModel,
+      backupMs,
+    });
     return {
       httpStatus: 200,
       body: {
@@ -298,11 +318,19 @@ export async function handleChatRequest(options) {
         reply: backupResult.reply,
         model: backupModel,
         fallbackUsed: true,
-        primaryError: primaryResult.error,
         serverLatencyMs: Math.max(0, Math.round(nowFn() - startMs)),
       },
     };
   }
+
+  console.warn('[api/chat] primary and backup failed', {
+    primaryModel,
+    primaryStatus: primaryResult.status,
+    primaryMs,
+    backupModel,
+    backupStatus: backupResult.status,
+    backupMs,
+  });
 
   const rateLimited = primaryResult.status === 429 || backupResult.status === 429;
   return {
@@ -310,8 +338,8 @@ export async function handleChatRequest(options) {
     body: {
       ok: false,
       error: rateLimited
-        ? 'Gemini free-tier rate limit reached on both models. Please wait a moment and try again.'
-        : `Both ${primaryModel} (${primaryResult.error}) and ${backupModel} (${backupResult.error}) failed.`,
+        ? 'Aria is temporarily busy due to rate limits. Please wait a moment and try again.'
+        : "Aria couldn't reach the AI service just now. Please try speaking again.",
     },
   };
 }
