@@ -1,8 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import './App.css';
 import { CallPanel } from './components/CallPanel.tsx';
+import { CallHistoryPanel } from './components/CallHistoryPanel.tsx';
 import { ControlPanel } from './components/ControlPanel.tsx';
 import { SpeechDiagnostics } from './components/SpeechDiagnostics.tsx';
+import {
+  loadCallRecords,
+  type StructuredCallRecord,
+} from './records/callStorage.ts';
 import {
   loadVoiceSettings,
   resetVoiceSettings,
@@ -11,11 +16,15 @@ import {
 } from './settings/voiceSettings.ts';
 import type { VoiceOptionLike } from './speech/voiceSelector.ts';
 
-type AppTab = 'call' | 'diagnostics';
+type AppTab = 'call' | 'history' | 'diagnostics';
 
 export function App() {
   const [activeTab, setActiveTab] = useState<AppTab>('call');
   const [settingsState, setSettingsState] = useState(() => loadVoiceSettings());
+  const [callHistoryState, setCallHistoryState] = useState<{
+    records: StructuredCallRecord[];
+    storageWarning: string | null;
+  }>(() => loadCallRecords());
   const [callActive, setCallActive] = useState(false);
   const [turnBusy, setTurnBusy] = useState(false);
   const [previewNotice, setPreviewNotice] = useState<string | null>(null);
@@ -59,6 +68,13 @@ export function App() {
     previewRunnerRef.current?.(voice);
   };
 
+  const handleCallRecordsChange = useCallback(
+    (records: StructuredCallRecord[], storageWarning: string | null) => {
+      setCallHistoryState({ records, storageWarning });
+    },
+    [],
+  );
+
   return (
     <div className="app-container">
       <nav className="top-nav" aria-label="Workspace Views">
@@ -72,6 +88,13 @@ export function App() {
             onClick={() => setActiveTab('call')}
           >
             Aria Call
+          </button>
+          <button
+            type="button"
+            className={activeTab === 'history' ? 'btn active' : 'btn'}
+            onClick={() => setActiveTab('history')}
+          >
+            Call History ({callHistoryState.records.length})
           </button>
           <button
             type="button"
@@ -91,6 +114,7 @@ export function App() {
             onCallActiveChange={setCallActive}
             onTurnBusyChange={setTurnBusy}
             registerPreviewRunner={registerPreviewRunner}
+            onCallRecordsChange={handleCallRecordsChange}
           />
           <ControlPanel
             settings={settingsState.settings}
@@ -104,6 +128,11 @@ export function App() {
             onReset={handleResetSettings}
           />
         </div>
+      ) : activeTab === 'history' ? (
+        <CallHistoryPanel
+          records={callHistoryState.records}
+          storageWarning={callHistoryState.storageWarning}
+        />
       ) : (
         <SpeechDiagnostics />
       )}

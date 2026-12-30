@@ -1197,3 +1197,87 @@ test('Voice selector defaults Google हिन्दी for Hindi/Hinglish, fema
   assert.strictEqual(switchSupervisor.getRestartCount(), 0);
   switchSupervisor.stopAll();
 });
+
+test('VoiceConversationController.exportCallSnapshot captures server events and failsafe error turns accurately', async () => {
+  let step = 0;
+  const supervisor = new RecognitionSupervisor({
+    createRecognition: (h) => ({
+      start: () => h.onStart(),
+      stop: () => h.onEnd(),
+      abort: () => undefined,
+    }),
+    onListeningChange: () => undefined,
+    onFinalTranscript: () => undefined,
+    onInterimTranscript: () => undefined,
+    onMicStatus: () => undefined,
+  });
+
+  const controller = new VoiceConversationController({
+    supervisor,
+    resumeDelayMs: 5,
+    getVoiceSettings: () => ({
+      speed: 1.1,
+      tone: 'Empathetic',
+      preferredVoiceName: '',
+      language: 'Auto-detect',
+      replyLength: 'Short',
+      customInstructions: '',
+    }),
+    getTtsDriverForText: () => ({
+      rate: 1.1,
+      warning: null,
+      driver: {
+        speakChunk: (_t, h) => {
+          h.onStart();
+          h.onEnd();
+        },
+        cancel: () => undefined,
+      },
+    }),
+    fetchImpl: async () => {
+      step += 1;
+      if (step === 1) {
+        return Response.json(
+          { ok: false, error: "Aria couldn't reach the AI service just now. Please try speaking again." },
+          { status: 503 },
+        );
+      }
+      return Response.json({
+        ok: true,
+        reply: 'Done. Your order ORD-103 for Green Tea Face Wash + Toner has been cancelled.',
+        model: 'server-rule',
+        fallbackUsed: false,
+        serverLatencyMs: 12,
+        modelCalls: 0,
+        toolsUsed: ['get_order_details', 'cancel_order'],
+        verifiedOrderId: 'ORD-103',
+        cancelledOrderId: 'ORD-103',
+        detectedLanguage: 'Hinglish',
+        sessionToken: 'tok-5',
+      });
+    },
+    onStatusChange: () => undefined,
+    onMessagesChange: () => undefined,
+    onError: () => undefined,
+    onWarning: () => undefined,
+    onLatencyUpdate: () => undefined,
+  });
+
+  controller.startSession();
+  await new Promise((r) => setTimeout(r, 15));
+  await controller.handleFinalTranscript('Check ORD-103', 100);
+  await new Promise((r) => setTimeout(r, 15));
+  await controller.handleFinalTranscript('Yes, cancel ORD-103 1177', 200);
+  await new Promise((r) => setTimeout(r, 15));
+
+  const snapshot = controller.exportCallSnapshot();
+  assert.strictEqual(snapshot.verifiedOrderId, 'ORD-103');
+  assert.strictEqual(snapshot.cancelledOrderId, 'ORD-103');
+  assert.deepStrictEqual(snapshot.toolsUsed, ['get_order_details', 'cancel_order']);
+  assert.strictEqual(snapshot.language, 'Hinglish');
+  assert.strictEqual(snapshot.serverEvents.length, 2);
+  assert.strictEqual(snapshot.serverEvents[0].ok, false);
+  assert.strictEqual(snapshot.serverEvents[1].ok, true);
+  assert.ok(snapshot.transcript.some((m) => m.kind === 'error'));
+  controller.endSession();
+});

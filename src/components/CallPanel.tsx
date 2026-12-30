@@ -28,6 +28,16 @@ import {
 import type { AuraOrder } from '../../shared/orders.ts';
 import type { HumanHandoffRecord } from '../../shared/orderTools.ts';
 import type { VoiceSettings } from '../settings/voiceSettings.ts';
+import {
+  loadCallRecords,
+  saveCallRecord,
+  type StructuredCallRecord,
+} from '../records/callStorage.ts';
+import {
+  buildFailedStartCallRecord,
+  buildStructuredCallRecord,
+} from '../records/callRecordBuilder.ts';
+import { CallRecordDetailCard } from './CallHistoryPanel.tsx';
 
 export interface CallPanelProps {
   voiceSettings: VoiceSettings;
@@ -35,6 +45,7 @@ export interface CallPanelProps {
   onCallActiveChange?: (active: boolean) => void;
   onTurnBusyChange?: (busy: boolean) => void;
   registerPreviewRunner?: (fn: ((voice: VoiceOptionLike) => void) | null) => void;
+  onCallRecordsChange?: (records: StructuredCallRecord[], storageWarning: string | null) => void;
 }
 
 function getOrderStatusBadgeClass(status: AuraOrder['status']): string {
@@ -56,6 +67,7 @@ export function CallPanel({
   onCallActiveChange,
   onTurnBusyChange,
   registerPreviewRunner,
+  onCallRecordsChange,
 }: CallPanelProps) {
   const [coordinator] = useState(() => new CallStartCoordinator());
   const voiceSettingsRef = useRef<VoiceSettings>(voiceSettings);
@@ -118,6 +130,7 @@ export function CallPanel({
     handoff: HumanHandoffRecord | null;
   }>({ verifiedOrderId: null, toolsUsed: [], handoff: null });
   const [handoffCard, setHandoffCard] = useState<HumanHandoffRecord | null>(null);
+  const [lastCallRecord, setLastCallRecord] = useState<StructuredCallRecord | null>(null);
   const [orderState, setOrderState] = useState(() => loadDemoOrders());
 
   const controllerRef = useRef<VoiceConversationController | null>(null);
@@ -351,17 +364,43 @@ export function CallPanel({
           activeSttLangRef.current = initialLang;
           setActiveSttLang(initialLang);
           controllerRef.current?.startSession();
+          return;
+        }
+        if (
+          outcome.reason === 'unsupported_browser' ||
+          outcome.reason === 'status_failed' ||
+          outcome.reason === 'mic_failed'
+        ) {
+          const latestSnapshot = coordinator.getSnapshot();
+          const existing = loadCallRecords().records;
+          const failedRecord = buildFailedStartCallRecord({
+            existingRecords: existing,
+            errorMessage: latestSnapshot.errorMessage ?? 'Call could not connect.',
+            voiceSettings: voiceSettingsRef.current,
+          });
+          const saved = saveCallRecord(failedRecord);
+          setLastCallRecord(failedRecord);
+          onCallRecordsChange?.(saved.records, saved.storageWarning);
         }
       });
-  }, [coordinator, hasSpeechSupport]);
+  }, [coordinator, hasSpeechSupport, onCallRecordsChange]);
 
   const handleEndCall = useCallback(() => {
-    controllerRef.current?.endSession();
+    const controller = controllerRef.current;
+    if (controller?.isActive()) {
+      const source = controller.exportCallSnapshot();
+      const existing = loadCallRecords().records;
+      const record = buildStructuredCallRecord({ existingRecords: existing, source });
+      const saved = saveCallRecord(record);
+      setLastCallRecord(record);
+      onCallRecordsChange?.(saved.records, saved.storageWarning);
+    }
+    controller?.endSession();
     setInterimText('');
     coordinator.endCall((next) => {
       setSnapshot(next);
     });
-  }, [coordinator]);
+  }, [coordinator, onCallRecordsChange]);
 
   const handleToggleMicLang = useCallback(() => {
     const nextLang: 'en-IN' | 'hi-IN' =
@@ -665,6 +704,13 @@ export function CallPanel({
             ))}
           </div>
         </div>
+
+        {lastCallRecord && !isActive && (
+          <div className="orders-section">
+            <h3>Latest Call Record</h3>
+            <CallRecordDetailCard record={lastCallRecord} />
+          </div>
+        )}
       </div>
     </section>
   );
