@@ -43,7 +43,7 @@ export function getGreetingText(language: VoiceLanguageSetting): string {
     case 'Hindi':
       return 'नमस्ते! मैं औरा स्किनकेयर सपोर्ट से आर्या हूँ। बताइए, आज मैं आपकी क्या मदद कर सकती हूँ?';
     case 'Hinglish':
-      return 'Namaste! Main Aura Skincare support se Aria hoon. Bataiye, aaj main aapki kya madad kar sakti hoon?';
+      return 'Hello! Aura Skincare support se Aria. Bataiye, kaise madad karun?';
     default:
       return "Hello! I'm Aria from Aura Skincare support. How can I help you today?";
   }
@@ -324,21 +324,21 @@ export function getServerChatErrorText(
 export function getSilenceCheckInText(language: VoiceLanguageSetting): string {
   switch (language) {
     case 'Hindi':
-      return 'क्या आप अभी भी कॉल पर हैं? मैं आपके ऑरा स्किनकेयर ऑर्डर में कैसे मदद कर सकती हूँ?';
+      return 'क्या आप मुझे सुन पा रहे हैं?';
     case 'Hinglish':
-      return 'Kya aap abhi bhi call par hain? Main aapke Aura Skincare order mein kaise madad kar sakti hoon?';
+      return 'Kya aap mujhe sun pa rahe hain?';
     default:
-      return 'Are you still there? How can I help with your Aura Skincare order?';
+      return 'Are you still with me?';
   }
 }
 
 export function getSilenceGoodbyeText(language: VoiceLanguageSetting): string {
   switch (language) {
     case 'Hindi':
-      return 'लगता है आप अभी व्यस्त हैं, इसलिए मैं यह कॉल समाप्त कर रही हूँ। ज़रूरत पड़ने पर कृपया दोबारा कॉल करें। नमस्ते!';
+      return 'मुझे आपकी तरफ़ से कोई जवाब नहीं मिला, इसलिए मैं अभी यह कॉल बंद कर रही हूँ। जब भी आपको मदद की ज़रूरत हो, कृपया दोबारा कॉल करें।';
     case 'Hinglish':
-      return 'Lagta hai aap abhi busy hain, isliye main call yahin end kar rahi hoon. Zaroorat hone par dobara call kijiyega. Take care!';
+      return 'Lagta hai abhi aap busy hain, isliye main call band kar rahi hoon. Jab chahein, dobara call karein.';
     default:
-      return 'It seems you stepped away, so I will end the call now. Feel free to call back anytime. Take care!';
+      return "I haven't heard from you, so I'll close this call now. Do call us again whenever you need help.";
   }
 }

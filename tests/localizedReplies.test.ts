@@ -77,6 +77,23 @@ test('All fixed server and client replies have natural English, Hindi, and Hingl
   assert.match(getConfirmationQuestionText(ord103, 'Hindi'), /[\u0900-\u097F]/);
   assert.match(getCancelledSuccessText(ord103, 'Hindi'), /रद्द कर दिया गया है/);
   assert.match(getCannotCancelText(ord101, 'Hindi'), /दरवाज़े पर/);
+  assert.match(getSilenceCheckInText('Hindi'), /[\u0900-\u097F]/);
+  assert.match(getSilenceGoodbyeText('Hindi'), /[\u0900-\u097F]/);
+  // Exact English & Hinglish greeting/silence phrases
+  assert.strictEqual(
+    getGreetingText('Hinglish'),
+    'Hello! Aura Skincare support se Aria. Bataiye, kaise madad karun?',
+  );
+  assert.strictEqual(getSilenceCheckInText('Hinglish'), 'Kya aap mujhe sun pa rahe hain?');
+  assert.strictEqual(
+    getSilenceGoodbyeText('Hinglish'),
+    'Lagta hai abhi aap busy hain, isliye main call band kar rahi hoon. Jab chahein, dobara call karein.',
+  );
+  assert.strictEqual(getSilenceCheckInText('English'), 'Are you still with me?');
+  assert.strictEqual(
+    getSilenceGoodbyeText('English'),
+    "I haven't heard from you, so I'll close this call now. Do call us again whenever you need help.",
+  );
   // Hinglish variants include door refusal clearly
   assert.match(getCannotCancelText(ord101, 'Hinglish'), /darwaze par.*refuse/i);
 });

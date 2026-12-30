@@ -1478,7 +1478,7 @@ test('Task 2.6 silence timer runs only while Listening, ignores no-speech mic re
   await turnPromise;
   // Still Speaking (held > 170ms) -> zero silence check-in fired
   await new Promise((r) => setTimeout(r, 170));
-  assert.strictEqual(spokenTexts.some((t) => /still there/i.test(t)), false);
+  assert.strictEqual(spokenTexts.some((t) => /still with me/i.test(t)), false);
   (holdTtsEnd as (() => void) | null)?.();
   await new Promise((r) => setTimeout(r, 15));
 
@@ -1493,7 +1493,7 @@ test('Task 2.6 silence timer runs only while Listening, ignores no-speech mic re
 
   // Check-in fires right around the original 140ms mark (already ~108ms elapsed during restarts -> wait 70ms)
   await new Promise((r) => setTimeout(r, 70));
-  const checkInCountAfterFirstSilence = spokenTexts.filter((t) => /still there/i.test(t)).length;
+  const checkInCountAfterFirstSilence = spokenTexts.filter((t) => /still with me/i.test(t)).length;
   assert.strictEqual(checkInCountAfterFirstSilence, 1);
   assert.strictEqual(autoEndCallCount, 0);
 
@@ -1512,8 +1512,8 @@ test('Task 2.6 silence timer runs only while Listening, ignores no-speech mic re
   controller.startSession();
   await new Promise((r) => setTimeout(r, 380));
 
-  assert.strictEqual(spokenTexts.filter((t) => /still there/i.test(t)).length, 1);
-  assert.strictEqual(spokenTexts.filter((t) => /stepped away/i.test(t)).length, 1);
+  assert.strictEqual(spokenTexts.filter((t) => /still with me/i.test(t)).length, 1);
+  assert.strictEqual(spokenTexts.filter((t) => /close this call/i.test(t)).length, 1);
   assert.strictEqual(autoEndCallCount, 1);
   assert.strictEqual(savedCallIds.length, 1);
   assert.strictEqual(controller.isActive(), false);
