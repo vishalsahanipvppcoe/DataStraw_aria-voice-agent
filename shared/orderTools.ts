@@ -11,6 +11,14 @@ import {
   parseOrderId,
   parsePhoneLast4,
 } from './spokenNumbers.ts';
+import {
+  getCancelAuthText,
+  getCancelledSuccessText,
+  getCannotCancelText,
+  getConfirmationQuestionText,
+  getHandoffReplyText,
+  type SupportedReplyLanguage,
+} from './localizedReplies.ts';
 
 export const MAX_FAILED_VERIFICATION_ATTEMPTS = 3;
 
@@ -309,25 +317,25 @@ export function classifyConfirmationResponse(utterance: string): 'confirmed' | '
   return 'other';
 }
 
-export function buildConfirmationQuestion(order: AuraOrder): string {
-  return `Just to confirm, would you like me to cancel order ${order.orderId} for ${order.item}? Please say yes to confirm.`;
+export function buildConfirmationQuestion(
+  order: AuraOrder,
+  language: SupportedReplyLanguage = 'English',
+): string {
+  return getConfirmationQuestionText(order, language);
 }
 
-export function buildCancelledSuccessReply(order: AuraOrder): string {
-  return `Done. Your order ${order.orderId} for ${order.item} has been cancelled.`;
+export function buildCancelledSuccessReply(
+  order: AuraOrder,
+  language: SupportedReplyLanguage = 'English',
+): string {
+  return getCancelledSuccessText(order, language);
 }
 
-export function buildCannotCancelReply(order: AuraOrder): string {
-  if (order.status === 'Out for Delivery') {
-    return `I'm sorry, I can't cancel order ${order.orderId} for ${order.item} because it is already Out for Delivery. However, you can refuse the package at your door when it arrives.`;
-  }
-  if (order.status === 'Shipped') {
-    return `I'm sorry, I can't cancel order ${order.orderId} for ${order.item} because it has already Shipped. However, you can refuse the package at your door when it arrives.`;
-  }
-  if (order.status === 'Delivered') {
-    return `I'm sorry, I can't cancel order ${order.orderId} for ${order.item} because it has already been Delivered. If it is unopened within 7 days or arrived damaged within 48 hours, I can help check return options or connect you to a human agent.`;
-  }
-  return `Order ${order.orderId} for ${order.item} is already Cancelled.`;
+export function buildCannotCancelReply(
+  order: AuraOrder,
+  language: SupportedReplyLanguage = 'English',
+): string {
+  return getCannotCancelText(order, language);
 }
 
 /**
@@ -342,16 +350,17 @@ export function executeCancelOrder(params: {
   pendingCancelOrderId: string | null;
   confirmedOnThisTurn: boolean;
   cancelledOrderIds?: readonly string[];
+  language?: SupportedReplyLanguage;
   nowMs?: number;
 }): CancelOrderResult {
+  const language = params.language ?? 'English';
   const verifiedId = params.verifiedOrderId?.trim().toUpperCase() || null;
   if (!verifiedId) {
     return {
       ok: false,
       code: 'NEEDS_VERIFICATION',
       orderId: null,
-      reply:
-        'Before I can cancel an order, I need to verify it first. Please share your order ID and the last 4 digits of your phone number.',
+      reply: getCancelAuthText('NEEDS_VERIFICATION', language),
     };
   }
 
@@ -363,7 +372,7 @@ export function executeCancelOrder(params: {
       ok: false,
       code: 'NEEDS_VERIFICATION',
       orderId: null,
-      reply: `I can only manage one verified order at a time. To check ${parsedRequested}, please share ${parsedRequested} along with the last 4 digits of its phone number.`,
+      reply: getCancelAuthText('MISMATCH_ORDER', language, parsedRequested),
     };
   }
 
@@ -377,8 +386,7 @@ export function executeCancelOrder(params: {
       ok: false,
       code: 'NEEDS_VERIFICATION',
       orderId: null,
-      reply:
-        "I couldn't find that order to cancel. Please share your order ID and the last 4 digits of your phone number.",
+      reply: getCancelAuthText('NOT_FOUND', language),
     };
   }
 
@@ -388,7 +396,7 @@ export function executeCancelOrder(params: {
       ok: false,
       code: 'NOT_CANCELLABLE',
       orderId: order.orderId,
-      reply: buildCannotCancelReply(order),
+      reply: buildCannotCancelReply(order, language),
     };
   }
 
@@ -401,7 +409,7 @@ export function executeCancelOrder(params: {
       ok: false,
       code: 'NEEDS_CONFIRMATION',
       orderId: order.orderId,
-      reply: buildConfirmationQuestion(order),
+      reply: buildConfirmationQuestion(order, language),
     };
   }
 
@@ -409,13 +417,13 @@ export function executeCancelOrder(params: {
     ok: true,
     code: 'CANCELLED',
     orderId: order.orderId,
-    reply: buildCancelledSuccessReply(order),
+    reply: buildCancelledSuccessReply(order, language),
   };
 }
 
 /**
  * Ensures Aria never claims an order is "cancelled" unless cancel_order succeeded on this turn
- * or the verified order is already in Cancelled state.
+ * or the verified order is already in Cancelled state (across English, Hindi, and Hinglish).
  */
 export function containsUnauthorizedCancelledClaim(
   reply: string,
@@ -424,16 +432,36 @@ export function containsUnauthorizedCancelledClaim(
   if (opts.toolSucceeded || opts.verifiedOrderStatus === 'Cancelled') {
     return false;
   }
-  return /\bcancell?ed\b|(?:रद्द|कैंसल)\s*(?:कर\s*दिया|हो\s*गया|है)/i.test(reply);
+  const hasEnglishClaim = /\bcancell?ed\b/i.test(reply);
+  const hasHinglishClaim =
+    /\b(?:cancel|kancel)\s+(?:kar\s+diya|kar\s+di|ho\s+gaya|ho\s+chuka|ho\s+chuki|kiya\s+gaya)(?:\s+hai)?\b|\border\s+cancel\s+(?:hai|ho\s+gaya)\b/i.test(
+      reply,
+    );
+  const hasHindiClaim =
+    /(?:रद्द|कैंसल)\s*(?:कर\s*दिया(?:\s*गया)?(?:\s*है)?|कर\s*दी(?:\s*गई)?(?:\s*है)?|हो\s*गया(?:\s*है)?|हो\s*चुका(?:\s*है)?|हो\s*गई(?:\s*है)?)/i.test(
+      reply,
+    );
+  return hasEnglishClaim || hasHinglishClaim || hasHindiClaim;
 }
 
 /**
- * Ensures Aria never claims a return was created/approved/scheduled when no return workflow exists.
+ * Ensures Aria never claims a return was created/approved/scheduled when no return workflow exists
+ * (across English, Hindi, and Hinglish).
  */
 export function containsUnauthorizedReturnClaim(reply: string): boolean {
-  return /\b(?:have|has\s+been|is|was)\s+(?:created|initiated|scheduled|approved|processed|booked)\s+(?:your\s+|a\s+)?return\b|\breturn\s+(?:has\s+been|is|was)\s+(?:created|initiated|scheduled|approved|processed|booked)\b/i.test(
-    reply,
-  );
+  const hasEnglishClaim =
+    /\b(?:have|has\s+been|is|was)\s+(?:created|initiated|scheduled|approved|processed|booked|registered|raised)\s+(?:your\s+|a\s+)?return\b|\breturn\s+(?:has\s+been|is|was)\s+(?:created|initiated|scheduled|approved|processed|booked|registered|raised)\b/i.test(
+      reply,
+    );
+  const hasHinglishClaim =
+    /\breturn\s+(?:create|initiate|schedule|approve|process|book|register|raise)\s+(?:kar\s+diya|kar\s+di|ho\s+gaya|kar\s+diya\s+hai)\b|\b(?:aapka\s+)?return\s+(?:ban|approve|process|book)\s+(?:gaya|ho\s+gaya)\b/i.test(
+      reply,
+    );
+  const hasHindiClaim =
+    /(?:रिटर्न|वापसी)\s*(?:बना\s*दिया|शुरू\s*कर\s*दिया|मंज़ूर\s*कर\s*दिया|बुक\s*कर\s*दिया|दर्ज\s*कर\s*दिया|स्वीकृत\s*कर\s*दिया|हो\s*गया)/i.test(
+      reply,
+    );
+  return hasEnglishClaim || hasHinglishClaim || hasHindiClaim;
 }
 
 export type HandoffReasonCode =
@@ -485,8 +513,10 @@ export function executeTransferToHuman(params: {
   verifiedOrderId: string | null;
   rawReasonCode: string;
   cancelledOrderIds?: readonly string[];
+  language?: SupportedReplyLanguage;
   nowMs?: number;
 }): TransferToHumanResult {
+  const language = params.language ?? 'English';
   const nowMs = params.nowMs ?? Date.now();
   let reasonCode = normalizeHandoffReasonCode(params.rawReasonCode);
 
@@ -520,10 +550,7 @@ export function executeTransferToHuman(params: {
         'Unverified caller asked to speak directly with a human support agent.',
     };
 
-    const reply =
-      reasonCode === 'DAMAGED_PRODUCT'
-        ? "I'm connecting you to a human support agent now. If it's within 48 hours of delivery, please keep photos ready and have your order ID handy."
-        : "I'm connecting you to a human support agent now and sharing your request so you don't need to repeat yourself.";
+    const reply = getHandoffReplyText({ verified: false, reasonCode, language });
 
     return {
       ok: true,
@@ -541,35 +568,26 @@ export function executeTransferToHuman(params: {
   }
 
   let summary: string;
-  let reply: string;
 
   switch (reasonCode) {
     case 'DAMAGED_PRODUCT':
       summary = `${verifiedOrder.customerName} reported a damaged item on verified order ${verifiedOrder.orderId} (${verifiedOrder.item}, ${verifiedOrder.deliveryEstimate}) within the 48-hour window. Photos required for replacement.`;
-      reply =
-        "Since your delivery is within the 48-hour window, please keep photos ready for a replacement. I'm connecting you to a human support agent now and sharing your summary so you won't need to repeat yourself.";
       break;
     case 'DAMAGED_PAST_48H':
       summary = `${verifiedOrder.customerName} reported a damaged item on verified order ${verifiedOrder.orderId} (${verifiedOrder.item}, ${verifiedOrder.deliveryEstimate}), past the 48-hour damage window. Escalated for manual review; no replacement promised.`;
-      reply =
-        "Our damaged-item replacement policy requires reporting within 48 hours of delivery, so I cannot promise a replacement. I'm connecting you to a human support agent now to review your case without making you repeat yourself.";
       break;
     case 'RETURN_FOLLOWUP':
       summary = `${verifiedOrder.customerName} requested return assistance for verified order ${verifiedOrder.orderId} (${verifiedOrder.item}, ${verifiedOrder.deliveryEstimate}).`;
-      reply =
-        "I'm connecting you to a human support agent now with your verified order details so they can assist with the next steps without you repeating yourself.";
       break;
     case 'OUT_OF_POLICY':
       summary = `${verifiedOrder.customerName} asked a question beyond standard policy on verified order ${verifiedOrder.orderId} (${verifiedOrder.item}, status: ${verifiedOrder.status}).`;
-      reply =
-        "I'm connecting you to a human support agent now and sharing your summary so you won't need to repeat yourself.";
       break;
     default:
       summary = `${verifiedOrder.customerName} asked to speak with a human agent regarding verified order ${verifiedOrder.orderId} (${verifiedOrder.item}, status: ${verifiedOrder.status}).`;
-      reply =
-        "I'm connecting you to a human support agent now and sharing your verified order summary so you won't need to repeat yourself.";
       break;
   }
+
+  const reply = getHandoffReplyText({ verified: true, reasonCode, language });
 
   return {
     ok: true,

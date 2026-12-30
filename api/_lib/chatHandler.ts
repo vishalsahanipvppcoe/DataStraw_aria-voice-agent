@@ -14,6 +14,14 @@ import {
 } from '../../shared/orderTools.ts';
 import { extractCustomerOrderIds } from '../../shared/spokenNumbers.ts';
 import {
+  getCancelDeclinedText,
+  getGuardFallbackText,
+  getServerChatErrorText,
+  resolveReplyLanguage,
+  type SupportedReplyLanguage,
+  type VoiceLanguageSetting,
+} from '../../shared/localizedReplies.ts';
+import {
   signSessionToken,
   verifySessionToken,
   type SessionState,
@@ -42,10 +50,17 @@ export type ReplyLengthOption = 'Short' | 'Detailed';
 export interface ServerVoiceSettings {
   tone: VoiceToneOption;
   replyLength: ReplyLengthOption;
+  language: VoiceLanguageSetting;
 }
 
 export const ALLOWED_TONES = new Set<VoiceToneOption>(['Friendly', 'Formal', 'Empathetic']);
 export const ALLOWED_REPLY_LENGTHS = new Set<ReplyLengthOption>(['Short', 'Detailed']);
+export const ALLOWED_LANGUAGES = new Set<VoiceLanguageSetting>([
+  'Auto-detect',
+  'English',
+  'Hindi',
+  'Hinglish',
+]);
 
 export interface ValidatedChatRequest {
   message: string;
@@ -175,11 +190,28 @@ function getReplyLengthInstruction(replyLength: ReplyLengthOption): string {
   return 'REPLY LENGTH — SHORT: Keep replies to 1 to 2 brief, crisp spoken sentences.';
 }
 
+function getLanguageInstruction(
+  setting: VoiceLanguageSetting,
+  resolvedLanguage: SupportedReplyLanguage,
+): string {
+  if (setting === 'Hindi') {
+    return 'LANGUAGE — HINDI: Reply ALWAYS in natural conversational Hindi using Devanagari script (e.g. "नमस्ते, मैं आपका ऑर्डर जांचती हूँ।"). Keep order IDs like ORD-103 clear. Do not switch into English sentences.';
+  }
+  if (setting === 'Hinglish') {
+    return 'LANGUAGE — HINGLISH: Reply ALWAYS in natural conversational Hinglish using Roman script mixing Hindi and English (e.g. "Main abhi aapka order ORD-103 check karti hoon.").';
+  }
+  if (setting === 'English') {
+    return 'LANGUAGE — ENGLISH: Reply ALWAYS in clear conversational English.';
+  }
+  return `LANGUAGE — AUTO-DETECT (CURRENT TURN: ${resolvedLanguage}): Mirror the customer's current language turn-by-turn. If they speak Devanagari Hindi, reply in Devanagari Hindi; if Roman Hinglish, reply in Roman Hinglish; if English, reply in English. Switch smoothly mid-call whenever the customer switches.`;
+}
+
 function buildSystemPrompt(
   verifiedOrderId: string | null,
   rememberedOrderId: string | null,
   cancelledOrderIds: readonly string[],
   voiceSettings: ServerVoiceSettings,
+  resolvedLanguage: SupportedReplyLanguage,
   nowMs: number,
 ): string {
   const verifiedOrder = verifiedOrderId
@@ -205,8 +237,8 @@ function buildSystemPrompt(
 
   return `You are Aria, a warm, clear, and brief customer support specialist for Aura Skincare.
 Keep replies natural for voice as plain conversational text without markdown, bullet points, or emojis.
-Reply in the same language the customer uses (English, Hindi, or Hinglish).
 
+${getLanguageInstruction(voiceSettings.language, resolvedLanguage)}
 ${getToneInstruction(voiceSettings.tone)}
 ${getReplyLengthInstruction(voiceSettings.replyLength)}
 
@@ -319,6 +351,7 @@ export function validateChatRequest(
 
   let tone: VoiceToneOption = 'Friendly';
   let replyLength: ReplyLengthOption = 'Short';
+  let language: VoiceLanguageSetting = 'Auto-detect';
   if (body.voiceSettings !== undefined) {
     if (typeof body.voiceSettings !== 'object' || body.voiceSettings === null || Array.isArray(body.voiceSettings)) {
       return { ok: false, error: 'voiceSettings must be an object.' };
@@ -338,6 +371,18 @@ export function validateChatRequest(
         return { ok: false, error: 'voiceSettings.replyLength must be Short or Detailed.' };
       }
       replyLength = rawSettings.replyLength as ReplyLengthOption;
+    }
+    if (rawSettings.language !== undefined) {
+      if (
+        typeof rawSettings.language !== 'string' ||
+        !ALLOWED_LANGUAGES.has(rawSettings.language as VoiceLanguageSetting)
+      ) {
+        return {
+          ok: false,
+          error: 'voiceSettings.language must be Auto-detect, English, Hindi, or Hinglish.',
+        };
+      }
+      language = rawSettings.language as VoiceLanguageSetting;
     }
   }
 
@@ -362,7 +407,7 @@ export function validateChatRequest(
       callSessionId,
       sessionToken,
       locallyCancelledOrderIds: [...new Set(locallyCancelledOrderIds)],
-      voiceSettings: { tone, replyLength },
+      voiceSettings: { tone, replyLength, language },
       preferredModel,
       disableFallback,
     },
@@ -631,11 +676,19 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
     callSessionId: validation.value.callSessionId,
     verifiedOrderId: null,
     rememberedOrderId: null,
+    lastDetectedLanguage: 'English',
     failedAttempts: 0,
     pendingCancelOrderId: null,
     cancelledOrderIds: [],
     exp: wallNowMs,
   };
+
+  const targetLanguage = resolveReplyLanguage({
+    setting: validation.value.voiceSettings.language,
+    utterance: validation.value.message,
+    lastDetectedLanguage: sessionState.lastDetectedLanguage ?? null,
+  });
+  sessionState.lastDetectedLanguage = targetLanguage;
 
   // Update rememberedOrderId ONLY from explicit IDs spoken in the current message.
   // A newly spoken ID replaces the previous rememberedOrderId and NEVER counts as verification.
@@ -663,6 +716,7 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
         callSessionId: sessionState.callSessionId,
         verifiedOrderId: sessionState.verifiedOrderId,
         rememberedOrderId: sessionState.rememberedOrderId,
+        lastDetectedLanguage: sessionState.lastDetectedLanguage ?? null,
         failedAttempts: sessionState.failedAttempts,
         pendingCancelOrderId: sessionState.pendingCancelOrderId,
         cancelledOrderIds: sessionState.cancelledOrderIds,
@@ -704,6 +758,7 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
       verifiedOrderId: sessionState.verifiedOrderId,
       rawReasonCode: params.rawReasonCode,
       cancelledOrderIds: mergedCancelledIds(),
+      language: targetLanguage,
       nowMs: wallNowMs,
     });
     const toolLatencyMs = Math.max(0, Math.round(nowFn() - params.toolStartMs));
@@ -735,6 +790,7 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
       pendingCancelOrderId: params.pendingOrderIdForCheck,
       confirmedOnThisTurn: params.confirmedOnThisTurn,
       cancelledOrderIds: mergedCancelledIds(),
+      language: targetLanguage,
       nowMs: wallNowMs,
     });
     const toolLatencyMs = Math.max(0, Math.round(nowFn() - params.toolStartMs));
@@ -776,11 +832,9 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
     let sanitized = rawReply;
     if (containsUnauthorizedReturnClaim(sanitized)) {
       if (verifiedOrder && evaluateReturnPolicy(verifiedOrder, wallNowMs).eligible) {
-        sanitized =
-          'Before checking next steps, please confirm if the product is unopened and unused in its original packaging. I can connect you to a human agent if it qualifies for a return.';
+        sanitized = getGuardFallbackText('RETURN_ELIGIBLE', targetLanguage);
       } else {
-        sanitized =
-          'I cannot create a return directly. Returns are accepted only within 7 days of delivery for unopened, unused items in original packaging, or I can connect you to a human agent.';
+        sanitized = getGuardFallbackText('RETURN_GENERAL', targetLanguage);
       }
     }
 
@@ -796,12 +850,12 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
     if (verifiedOrder) {
       if (verifiedOrder.status === 'Processing') {
         sessionState.pendingCancelOrderId = verifiedOrder.orderId;
-        return buildConfirmationQuestion(verifiedOrder);
+        return buildConfirmationQuestion(verifiedOrder, targetLanguage);
       }
-      return buildCannotCancelReply(verifiedOrder);
+      return buildCannotCancelReply(verifiedOrder, targetLanguage);
     }
 
-    return "I haven't changed any order yet. Please share your order ID and the last 4 digits of your phone number so I can verify it first.";
+    return getGuardFallbackText('UNVERIFIED_CANCEL', targetLanguage);
   };
 
   // Pending confirmation check runs FIRST: "Yes" ONLY counts on this very next turn.
@@ -826,9 +880,8 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
 
     if (confirmation === 'declined') {
       const pendingOrder = getEffectiveServerOrder(pendingOrderId, mergedCancelledIds(), wallNowMs);
-      const itemText = pendingOrder ? ` (${pendingOrder.item})` : '';
       return buildSuccessResult({
-        reply: `Okay, I will keep order ${pendingOrderId}${itemText} active without making any changes. How else can I help you today?`,
+        reply: getCancelDeclinedText(pendingOrderId, pendingOrder?.item ?? null, targetLanguage),
         model: 'server-rule',
         fallbackUsed: false,
         modelCalls: 0,
@@ -846,6 +899,7 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
     sessionState.rememberedOrderId,
     mergedCancelledIds(),
     validation.value.voiceSettings,
+    targetLanguage,
     wallNowMs,
   );
 
@@ -892,10 +946,10 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
       body: {
         ok: false,
         error: isAuth
-          ? 'Server AI configuration needs attention. Please try again later.'
+          ? getServerChatErrorText('AUTH', targetLanguage)
           : is429
-            ? 'Aria is temporarily busy due to rate limits. Please wait a moment and try again.'
-            : "Aria couldn't reach the AI service just now. Please try speaking again.",
+            ? getServerChatErrorText('RATE_LIMIT', targetLanguage)
+            : getServerChatErrorText('UNAVAILABLE', targetLanguage),
       },
     };
   }
@@ -1036,6 +1090,7 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
       sessionState.rememberedOrderId,
       mergedCancelledIds(),
       validation.value.voiceSettings,
+      targetLanguage,
       wallNowMs,
     ),
     contents: secondContents,
@@ -1061,8 +1116,8 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
       body: {
         ok: false,
         error: is429
-          ? 'Aria is temporarily busy due to rate limits. Please wait a moment and try again.'
-          : "Aria couldn't reach the AI service just now. Please try speaking again.",
+          ? getServerChatErrorText('RATE_LIMIT', targetLanguage)
+          : getServerChatErrorText('UNAVAILABLE', targetLanguage),
       },
     };
   }

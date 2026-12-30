@@ -4,6 +4,11 @@ import {
   DEFAULT_VOICE_SETTINGS,
   type VoiceSettings,
 } from '../settings/voiceSettings.ts';
+import {
+  getConnectionErrorSpeech,
+  getGreetingText,
+  resolveReplyLanguage,
+} from '../../shared/localizedReplies.ts';
 
 export const FIXED_GREETING_TEXT =
   "Hello! I'm Aria from Aura Skincare support. How can I help you today?";
@@ -819,12 +824,14 @@ export class VoiceConversationController {
     this.cb.onMessagesChange([]);
     this.cb.onSessionMetaChange?.({ verifiedOrderId: null, toolsUsed: [], handoff: null });
 
-    this.addMessage('aria', FIXED_GREETING_TEXT, { kind: 'greeting' });
-    this.history.push({ role: 'model', text: FIXED_GREETING_TEXT });
+    const startSettings = this.cb.getVoiceSettings?.() ?? DEFAULT_VOICE_SETTINGS;
+    const greetingText = getGreetingText(startSettings.language);
+    this.addMessage('aria', greetingText, { kind: 'greeting' });
+    this.history.push({ role: 'model', text: greetingText });
 
     // Arm supervisor paused while fixed greeting speaks, then resume listening cleanly.
     this.cb.supervisor.startCallListening({ startPaused: true });
-    this.speakReply(myGen, FIXED_GREETING_TEXT, null, null);
+    this.speakReply(myGen, greetingText, null, null);
   }
 
   async handleFinalTranscript(transcript: string, speechEndAt: number | null) {
@@ -864,6 +871,7 @@ export class VoiceConversationController {
         voiceSettings: {
           tone: liveSettings.tone,
           replyLength: liveSettings.replyLength,
+          language: liveSettings.language,
         },
         signal: abortController.signal,
         timeoutMs: this.cb.chatTimeoutMs,
@@ -888,9 +896,14 @@ export class VoiceConversationController {
     if (!outcome.ok) {
       this.processingTurn = false;
       if (!outcome.cancelled) {
+        const errorLang = resolveReplyLanguage({
+          setting: liveSettings.language,
+          utterance: trimmed,
+          lastDetectedLanguage: null,
+        });
         this.addMessage('aria', outcome.error, { kind: 'error' });
         this.cb.onError(outcome.error);
-        this.speakReply(myGen, FIXED_ERROR_SPEECH, null, null);
+        this.speakReply(myGen, getConnectionErrorSpeech(errorLang), null, null);
         return;
       }
       this.scheduleResume(myGen);

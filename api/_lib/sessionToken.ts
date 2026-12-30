@@ -1,4 +1,5 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
+import type { SupportedReplyLanguage } from '../../shared/localizedReplies.ts';
 
 export const SESSION_TTL_MS = 15 * 60 * 1000; // 15 minutes per call
 
@@ -6,6 +7,7 @@ export interface SessionState {
   callSessionId: string;
   verifiedOrderId: string | null; // Strictly one verified order at a time
   rememberedOrderId: string | null; // Unverified caller-mentioned candidate order ID only
+  lastDetectedLanguage?: SupportedReplyLanguage | null;
   failedAttempts: number;
   pendingCancelOrderId: string | null;
   cancelledOrderIds: string[];
@@ -16,6 +18,7 @@ export type SignSessionInput = {
   callSessionId: string;
   verifiedOrderId: string | null;
   rememberedOrderId?: string | null;
+  lastDetectedLanguage?: SupportedReplyLanguage | null;
   failedAttempts: number;
   pendingCancelOrderId?: string | null;
   cancelledOrderIds?: readonly string[];
@@ -41,6 +44,7 @@ export function signSessionToken(
     callSessionId: state.callSessionId,
     verifiedOrderId: state.verifiedOrderId,
     rememberedOrderId: state.rememberedOrderId ?? null,
+    ...(state.lastDetectedLanguage ? { lastDetectedLanguage: state.lastDetectedLanguage } : {}),
     failedAttempts: Math.max(0, Math.floor(state.failedAttempts)),
     pendingCancelOrderId: state.pendingCancelOrderId ?? null,
     cancelledOrderIds: [...new Set((state.cancelledOrderIds ?? []).map((id) => id.trim().toUpperCase()).filter(Boolean))],
@@ -114,6 +118,11 @@ export function verifySessionToken(
     verifiedOrderId: obj.verifiedOrderId,
     rememberedOrderId:
       typeof obj.rememberedOrderId === 'string' ? obj.rememberedOrderId : null,
+    ...(obj.lastDetectedLanguage === 'English' ||
+    obj.lastDetectedLanguage === 'Hindi' ||
+    obj.lastDetectedLanguage === 'Hinglish'
+      ? { lastDetectedLanguage: obj.lastDetectedLanguage }
+      : {}),
     failedAttempts: Math.max(0, Math.floor(obj.failedAttempts)),
     pendingCancelOrderId:
       typeof obj.pendingCancelOrderId === 'string' ? obj.pendingCancelOrderId : null,

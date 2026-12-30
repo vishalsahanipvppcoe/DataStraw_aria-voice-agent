@@ -804,3 +804,83 @@ test('voiceSettings.replyLength validates options and configures Detailed length
   assert.match(sysText, /REPLY LENGTH — DETAILED/);
   assert.strictEqual(maxTokens, 380);
 });
+
+test('Language Auto-detect switches mid-call across English, Hindi, and Hinglish including localized fixed replies & guards', async () => {
+  const invalidLang = await handleChatRequest({
+    rawBody: { message: 'Hello', voiceSettings: { language: 'French' } },
+    apiKey: 'test-key',
+  });
+  assert.strictEqual(invalidLang.httpStatus, 400);
+
+  // Turn 1: Hindi utterance verifies & triggers Hindi fixed cancellation confirmation on pending order
+  const verifiedToken = signSessionToken(
+    { callSessionId: 'call-lang', verifiedOrderId: 'ORD-103', failedAttempts: 0 },
+    'test-key',
+    Date.now(),
+  );
+  const hindiAsk = await handleChatRequest({
+    rawBody: {
+      message: 'मेरा ऑर्डर रद्द कर दो',
+      history: [],
+      callSessionId: 'call-lang',
+      sessionToken: verifiedToken,
+      voiceSettings: { language: 'Auto-detect' },
+    },
+    apiKey: 'test-key',
+    fetchImpl: async () =>
+      Response.json({
+        candidates: [
+          {
+            content: {
+              role: 'model',
+              parts: [{ functionCall: { name: 'cancel_order', args: { order_id: 'ORD-103' } } }],
+            },
+          },
+        ],
+      }),
+  });
+  assert.strictEqual(hindiAsk.httpStatus, 200);
+  if (!hindiAsk.body.ok) return;
+  assert.match(hindiAsk.body.reply, /[\u0900-\u097F]/);
+  assert.match(hindiAsk.body.reply, /ORD-103/);
+
+  // Turn 2: Hinglish confirmation "Haan kar do" cancels and replies in Hinglish
+  const hinglishConfirm = await handleChatRequest({
+    rawBody: {
+      message: 'Haan kar do',
+      history: [],
+      callSessionId: 'call-lang',
+      sessionToken: hindiAsk.body.sessionToken,
+      voiceSettings: { language: 'Auto-detect' },
+    },
+    apiKey: 'test-key',
+  });
+  assert.strictEqual(hinglishConfirm.httpStatus, 200);
+  if (!hinglishConfirm.body.ok) return;
+  assert.strictEqual(hinglishConfirm.body.cancelledOrderId, 'ORD-103');
+  assert.match(hinglishConfirm.body.reply, /cancel kar diya gaya hai/i);
+
+  // Guard blocks premature Hindi cancelled claim when cancel_order has NOT succeeded
+  const ord101Token = signSessionToken(
+    { callSessionId: 'call-hi-guard', verifiedOrderId: 'ORD-101', failedAttempts: 0 },
+    'test-key',
+    Date.now(),
+  );
+  const guardedHi = await handleChatRequest({
+    rawBody: {
+      message: 'मेरा ऑर्डर रद्द करें',
+      history: [],
+      callSessionId: 'call-hi-guard',
+      sessionToken: ord101Token,
+    },
+    apiKey: 'test-key',
+    fetchImpl: async () =>
+      Response.json({
+        candidates: [{ content: { parts: [{ text: 'मैंने आपका ऑर्डर रद्द कर दिया है।' }] } }],
+      }),
+  });
+  assert.strictEqual(guardedHi.httpStatus, 200);
+  if (guardedHi.body.ok) {
+    assert.match(guardedHi.body.reply, /दरवाज़े पर/);
+  }
+});

@@ -1,5 +1,6 @@
 import {
   ALLOWED_REPLY_LENGTHS,
+  ALLOWED_VOICE_LANGUAGES,
   ALLOWED_VOICE_TONES,
   MAX_SPEECH_SPEED,
   MIN_SPEECH_SPEED,
@@ -128,6 +129,31 @@ export function ControlPanel({
           </div>
           <p className="muted small">
             Short keeps replies to 1–2 sentences; Detailed gives 3–5 helpful sentences.
+          </p>
+        </div>
+
+        <div className="control-block">
+          <div className="control-label-row">
+            <span>
+              <strong>Language:</strong> {settings.language}
+            </span>
+            <span className="badge warn">Applies from next call</span>
+          </div>
+          <div className="tone-row" role="group" aria-label="Language">
+            {ALLOWED_VOICE_LANGUAGES.map((lang) => (
+              <button
+                key={lang}
+                type="button"
+                className={settings.language === lang ? 'btn active' : 'btn'}
+                onClick={() => onChange({ ...settings, language: lang })}
+              >
+                {lang}
+              </button>
+            ))}
+          </div>
+          <p className="muted small">
+            Mic listens in <code>hi-IN</code> when set to Hindi, or <code>en-IN</code> for English,
+            Hinglish &amp; Auto-detect. Auto-detect mirrors your spoken language turn-by-turn.
           </p>
         </div>
 

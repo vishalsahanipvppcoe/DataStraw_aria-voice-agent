@@ -1,0 +1,124 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  detectLanguageFromUtterance,
+  getCancelDeclinedText,
+  getCancelledSuccessText,
+  getCannotCancelText,
+  getConfirmationQuestionText,
+  getConnectionErrorSpeech,
+  getGreetingText,
+  getHandoffReplyText,
+  resolveReplyLanguage,
+} from '../shared/localizedReplies.ts';
+import {
+  containsUnauthorizedCancelledClaim,
+  containsUnauthorizedReturnClaim,
+} from '../shared/orderTools.ts';
+
+test('detectLanguageFromUtterance and resolveReplyLanguage handle English, Hindi, Hinglish, and digit-only follow-ups', () => {
+  assert.strictEqual(detectLanguageFromUtterance('Where is my order?'), 'English');
+  assert.strictEqual(detectLanguageFromUtterance('मेरा ऑर्डर कहाँ है?'), 'Hindi');
+  assert.strictEqual(detectLanguageFromUtterance('Mera order cancel karna hai.'), 'Hinglish');
+  assert.strictEqual(detectLanguageFromUtterance('1177'), null);
+
+  // Digit-only turn preserves lastDetectedLanguage during Auto-detect
+  assert.strictEqual(
+    resolveReplyLanguage({
+      setting: 'Auto-detect',
+      utterance: '1177',
+      lastDetectedLanguage: 'Hindi',
+    }),
+    'Hindi',
+  );
+  // Mid-call switch from English to Hinglish
+  assert.strictEqual(
+    resolveReplyLanguage({
+      setting: 'Auto-detect',
+      utterance: 'Mera order cancel karna hai.',
+      lastDetectedLanguage: 'English',
+    }),
+    'Hinglish',
+  );
+  // Explicit setting overrides utterance
+  assert.strictEqual(
+    resolveReplyLanguage({
+      setting: 'Hindi',
+      utterance: 'Hello',
+      lastDetectedLanguage: 'English',
+    }),
+    'Hindi',
+  );
+});
+
+test('All fixed server and client replies have natural English, Hindi, and Hinglish variants', () => {
+  const ord103 = { orderId: 'ORD-103', item: 'Green Tea Face Wash + Toner' };
+  const ord101 = {
+    orderId: 'ORD-101',
+    item: 'Vitamin C Serum (30ml)',
+    status: 'Out for Delivery' as const,
+  };
+
+  for (const lang of ['English', 'Hindi', 'Hinglish'] as const) {
+    assert.ok(getGreetingText(lang).length > 10);
+    assert.ok(getConnectionErrorSpeech(lang).length > 10);
+    assert.match(getConfirmationQuestionText(ord103, lang), /ORD-103/);
+    assert.match(getCancelledSuccessText(ord103, lang), /ORD-103/);
+    assert.match(getCancelDeclinedText('ORD-103', ord103.item, lang), /ORD-103/);
+    assert.match(getCannotCancelText(ord101, lang), /ORD-101/);
+    assert.ok(getHandoffReplyText({ verified: false, reasonCode: 'CUSTOMER_REQUESTED_HUMAN', language: lang }).length > 10);
+  }
+
+  // Hindi variants use Devanagari
+  assert.match(getConfirmationQuestionText(ord103, 'Hindi'), /[\u0900-\u097F]/);
+  assert.match(getCancelledSuccessText(ord103, 'Hindi'), /रद्द कर दिया गया है/);
+  assert.match(getCannotCancelText(ord101, 'Hindi'), /दरवाज़े पर/);
+  // Hinglish variants include door refusal clearly
+  assert.match(getCannotCancelText(ord101, 'Hinglish'), /darwaze par.*refuse/i);
+});
+
+test('Unauthorized cancelled and return-created guards catch English, Hindi, and Hinglish false claims without false positives', () => {
+  // False claims blocked
+  assert.strictEqual(
+    containsUnauthorizedCancelledClaim('मैंने आपका ऑर्डर रद्द कर दिया है।', {
+      toolSucceeded: false,
+      verifiedOrderStatus: 'Processing',
+    }),
+    true,
+  );
+  assert.strictEqual(
+    containsUnauthorizedCancelledClaim('Aapka order cancel ho gaya hai.', {
+      toolSucceeded: false,
+      verifiedOrderStatus: 'Processing',
+    }),
+    true,
+  );
+  assert.strictEqual(
+    containsUnauthorizedReturnClaim('मैंने आपका रिटर्न बना दिया है।'),
+    true,
+  );
+  assert.strictEqual(
+    containsUnauthorizedReturnClaim('Aapka return create kar diya hai.'),
+    true,
+  );
+
+  // Valid confirmation questions and refusals are allowed cleanly
+  assert.strictEqual(
+    containsUnauthorizedCancelledClaim(
+      getConfirmationQuestionText({ orderId: 'ORD-103', item: 'Face Wash' }, 'Hindi'),
+      { toolSucceeded: false, verifiedOrderStatus: 'Processing' },
+    ),
+    false,
+  );
+  assert.strictEqual(
+    containsUnauthorizedCancelledClaim(
+      getCannotCancelText({ orderId: 'ORD-101', item: 'Serum', status: 'Out for Delivery' }, 'Hinglish'),
+      { toolSucceeded: false, verifiedOrderStatus: 'Out for Delivery' },
+    ),
+    false,
+  );
+  assert.strictEqual(
+    containsUnauthorizedReturnClaim('Main directly return create nahi kar sakti.'),
+    false,
+  );
+});

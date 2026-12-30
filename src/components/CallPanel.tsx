@@ -69,6 +69,8 @@ export function CallPanel({
     voicesRef.current = voices;
   }, [voices]);
 
+  const activeSttLangRef = useRef<string>(DEFAULT_STT_LANG);
+
   const capabilities = useMemo(
     () =>
       detectSpeechCapabilities({
@@ -129,7 +131,7 @@ export function CallPanel({
           return null;
         }
         const rec = new Ctor();
-        rec.lang = DEFAULT_STT_LANG;
+        rec.lang = activeSttLangRef.current;
         rec.continuous = true;
         rec.interimResults = true;
         rec.maxAlternatives = 1;
@@ -336,6 +338,8 @@ export function CallPanel({
       })
       .then((outcome) => {
         if (outcome.started) {
+          activeSttLangRef.current =
+            voiceSettingsRef.current.language === 'Hindi' ? 'hi-IN' : DEFAULT_STT_LANG;
           controllerRef.current?.startSession();
         }
       });
@@ -435,8 +439,9 @@ export function CallPanel({
           <div>
             <h2>Aria — Aura Skincare Voice Support</h2>
             <p className="muted">
-              Click Start Call and speak naturally. Recognition uses en-IN for now; temporary echo
-              guard pauses the mic while Aria speaks (barge-in is scheduled for Task 2.5).
+              Click Start Call and speak naturally. Language mic mode ({voiceSettings.language} →{' '}
+              {voiceSettings.language === 'Hindi' ? 'hi-IN' : 'en-IN'}) locks per call; temporary
+              echo guard pauses the mic while Aria speaks (barge-in is scheduled for Task 2.5).
             </p>
           </div>
           <div className="server-status-group">

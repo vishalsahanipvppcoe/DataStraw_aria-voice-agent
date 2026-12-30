@@ -998,10 +998,12 @@ test('Live mid-call speed and tone changes take effect from Aria very next reply
   assert.deepStrictEqual(seenPayloads[0].voiceSettings, {
     tone: 'Friendly',
     replyLength: 'Short',
+    language: 'Auto-detect',
   });
   assert.deepStrictEqual(seenPayloads[1].voiceSettings, {
     tone: 'Formal',
     replyLength: 'Short',
+    language: 'Auto-detect',
   });
   // Greeting (1.1), Turn 1 (1.1), Turn 2 (0.7)
   assert.deepStrictEqual(spokenRates, [1.1, 1.1, 0.7]);
