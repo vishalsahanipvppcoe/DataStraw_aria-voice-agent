@@ -1,15 +1,25 @@
 import {
+  ALLOWED_REPLY_LENGTHS,
   ALLOWED_VOICE_TONES,
   MAX_SPEECH_SPEED,
   MIN_SPEECH_SPEED,
   type VoiceSettings,
 } from '../settings/voiceSettings.ts';
+import {
+  getApprovedFemaleVoices,
+  getHindiVoiceNotice,
+  type VoiceOptionLike,
+} from '../speech/voiceSelector.ts';
 
 export interface ControlPanelProps {
   settings: VoiceSettings;
   storageWarning: string | null;
   callActive: boolean;
+  voices: readonly VoiceOptionLike[];
+  previewDisabled?: boolean;
+  previewNotice?: string | null;
   onChange: (next: VoiceSettings) => void;
+  onPreviewVoice: (voice: VoiceOptionLike) => void;
   onReset: () => void;
 }
 
@@ -17,9 +27,18 @@ export function ControlPanel({
   settings,
   storageWarning,
   callActive,
+  voices,
+  previewDisabled = false,
+  previewNotice = null,
   onChange,
+  onPreviewVoice,
   onReset,
 }: ControlPanelProps) {
+  const approvedVoices = getApprovedFemaleVoices(voices);
+  const hindiVoiceNotice = getHindiVoiceNotice(voices);
+  const effectiveSelectedVoiceName =
+    settings.preferredVoiceName || approvedVoices[0]?.name || '';
+
   return (
     <section className="diag-card control-panel-card" aria-label="Voice Control Panel">
       <div className="orders-header-row">
@@ -86,6 +105,72 @@ export function ControlPanel({
               ? 'Next reply from Aria will immediately use this speed and tone.'
               : 'Changes persist automatically across page reloads.'}
           </p>
+        </div>
+
+        <div className="control-block">
+          <div className="control-label-row">
+            <span>
+              <strong>Reply length:</strong> {settings.replyLength}
+            </span>
+            <span className="badge ok">Live mid-call</span>
+          </div>
+          <div className="tone-row" role="group" aria-label="Reply length">
+            {ALLOWED_REPLY_LENGTHS.map((len) => (
+              <button
+                key={len}
+                type="button"
+                className={settings.replyLength === len ? 'btn active' : 'btn'}
+                onClick={() => onChange({ ...settings, replyLength: len })}
+              >
+                {len}
+              </button>
+            ))}
+          </div>
+          <p className="muted small">
+            Short keeps replies to 1–2 sentences; Detailed gives 3–5 helpful sentences.
+          </p>
+        </div>
+
+        <div className="control-block">
+          <div className="control-label-row">
+            <span>
+              <strong>Voices ({approvedVoices.length} female):</strong>
+            </span>
+            <span className="badge ok">Live next reply</span>
+          </div>
+          {approvedVoices.length === 0 ? (
+            <p className="alert warn">No approved female voices detected in this browser yet.</p>
+          ) : (
+            <ul className="voice-list">
+              {approvedVoices.map((voice) => {
+                const isSelected = voice.name === effectiveSelectedVoiceName;
+                return (
+                  <li key={`${voice.name}-${voice.lang}`} className="voice-item-row">
+                    <button
+                      type="button"
+                      className={isSelected ? 'btn active' : 'btn'}
+                      onClick={() => onChange({ ...settings, preferredVoiceName: voice.name })}
+                    >
+                      {isSelected ? 'Selected' : 'Use'}
+                    </button>
+                    <span className="small voice-item-name">
+                      {voice.name} <span className="muted">({voice.lang})</span>
+                    </span>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={previewDisabled}
+                      onClick={() => onPreviewVoice(voice)}
+                    >
+                      Preview
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+          {hindiVoiceNotice && <p className="muted small">{hindiVoiceNotice}</p>}
+          {previewNotice && <p className="alert warn">{previewNotice}</p>}
         </div>
       </div>
     </section>

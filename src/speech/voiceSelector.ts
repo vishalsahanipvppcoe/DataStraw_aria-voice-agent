@@ -64,6 +64,34 @@ export function getApprovedFemaleVoices<T extends VoiceOptionLike>(voices: reado
   );
 }
 
+export function getApprovedHindiFemaleVoices<T extends VoiceOptionLike>(
+  voices: readonly T[],
+): T[] {
+  return voices.filter(
+    (voice) =>
+      voice.lang.toLowerCase().startsWith('hi') &&
+      APPROVED_HINDI_FEMALE_VOICES.some((allowed) => matchesVoiceName(voice.name, allowed)),
+  );
+}
+
+export function getHindiVoiceNotice<T extends VoiceOptionLike>(voices: readonly T[]): string | null {
+  const hindiVoices = getApprovedHindiFemaleVoices(voices);
+  if (hindiVoices.length === 0) {
+    return 'No approved Hindi female voice (such as Google हिन्दी) is installed; Hindi audio playback will be skipped instead of using an incompatible English voice.';
+  }
+  if (hindiVoices.length === 1) {
+    return `Only 1 approved Hindi female voice found (${hindiVoices[0].name}); Hindi replies automatically route to it.`;
+  }
+  return null;
+}
+
+export function buildVoicePreviewText(voice: VoiceOptionLike): string {
+  if (voice.lang.toLowerCase().startsWith('hi')) {
+    return 'नमस्ते! मैं औरा स्किनकेयर से आर्या हूँ। बताइए, मैं आपकी क्या मदद कर सकती हूँ?';
+  }
+  return "Hello! I'm Aria from Aura Skincare support. How can I help you today?";
+}
+
 /**
  * Selects an approved female voice suitable for the text.
  * Never sends Devanagari Hindi text to an English-only voice like Microsoft Heera,
@@ -72,10 +100,20 @@ export function getApprovedFemaleVoices<T extends VoiceOptionLike>(voices: reado
 export function selectFemaleVoiceForText<T extends VoiceOptionLike>(
   text: string,
   voices: readonly T[],
+  preferredVoiceName?: string,
 ): VoiceSelectionResult<T> {
   const isHindiText = containsDevanagari(text);
+  const trimmedPref = preferredVoiceName?.trim() ?? '';
 
   if (isHindiText) {
+    if (trimmedPref) {
+      const preferredHindi = getApprovedHindiFemaleVoices(voices).find((v) =>
+        matchesVoiceName(v.name, trimmedPref),
+      );
+      if (preferredHindi) {
+        return { voice: preferredHindi, canSpeak: true, isHindiText: true, warning: null };
+      }
+    }
     for (const allowed of APPROVED_HINDI_FEMALE_VOICES) {
       const match = voices.find(
         (v) => v.lang.toLowerCase().startsWith('hi') && matchesVoiceName(v.name, allowed),
@@ -91,6 +129,15 @@ export function selectFemaleVoiceForText<T extends VoiceOptionLike>(
       warning:
         'No approved Hindi female voice (such as Google हिन्दी) is available on this device, so Hindi text was not sent to an incompatible English voice.',
     };
+  }
+
+  if (trimmedPref) {
+    const preferredApproved = getApprovedFemaleVoices(voices).find(
+      (v) => v.name.toLowerCase() === trimmedPref.toLowerCase(),
+    );
+    if (preferredApproved) {
+      return { voice: preferredApproved, canSpeak: true, isHindiText: false, warning: null };
+    }
   }
 
   for (const allowed of APPROVED_ENGLISH_FEMALE_VOICES) {

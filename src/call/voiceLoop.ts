@@ -191,7 +191,8 @@ export interface TtsDriver {
 
 export function computeWatchdogMs(chunkText: string, rate = 1.0): number {
   const safeRate = Math.max(0.5, rate);
-  return Math.max(4500, Math.min(25000, Math.round((chunkText.length * 140) / safeRate) + 2500));
+  const maxBudgetMs = Math.round(45000 / safeRate);
+  return Math.max(6000, Math.min(maxBudgetMs, Math.round((chunkText.length * 180) / safeRate) + 4500));
 }
 
 /**
@@ -705,6 +706,8 @@ export class VoiceConversationController {
   private messages: ConversationMessage[] = [];
   private inFlightAbort: AbortController | null = null;
   private activeTts: { cancel: () => void } | null = null;
+  private activePreviewTts: { cancel: () => void } | null = null;
+  private previewing = false;
   private resumeTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
   private processingTurn = false;
   private callSessionId = '';
@@ -719,6 +722,62 @@ export class VoiceConversationController {
 
   isActive(): boolean {
     return this.active;
+  }
+
+  /**
+   * Plays a voice preview safely: if a call is active, pauses SpeechRecognition
+   * before playing and resumes listening only after TTS finishes so the mic cannot
+   * pick up preview audio. Returns false if Aria is currently handling a turn.
+   */
+  playVoicePreview(text: string, driver: TtsDriver, rate: number): boolean {
+    if (this.active && this.processingTurn) {
+      return false;
+    }
+
+    if (this.activePreviewTts) {
+      this.activePreviewTts.cancel();
+      this.activePreviewTts = null;
+    }
+
+    const myGen = this.generation;
+    const wasCallActive = this.active;
+    if (wasCallActive) {
+      this.cb.supervisor.pauseForTts();
+      this.cb.onStatusChange('Speaking');
+    }
+
+    this.previewing = true;
+    let completed = false;
+    let previewHandle: { cancel: () => void } | null = null;
+
+    previewHandle = speakWithWatchdog({
+      text,
+      rate,
+      driver,
+      onComplete: ({ cancelled }) => {
+        completed = true;
+        this.previewing = false;
+        if (previewHandle && this.activePreviewTts === previewHandle) {
+          this.activePreviewTts = null;
+        }
+        if (wasCallActive && !cancelled && this.active && this.generation === myGen && !this.processingTurn) {
+          this.scheduleResume(myGen);
+        }
+      },
+    });
+
+    if (!completed) {
+      this.activePreviewTts = previewHandle;
+    }
+    return true;
+  }
+
+  stopVoicePreview() {
+    if (this.activePreviewTts) {
+      this.activePreviewTts.cancel();
+      this.activePreviewTts = null;
+    }
+    this.previewing = false;
   }
 
   getSessionToken(): string | null {
@@ -769,7 +828,7 @@ export class VoiceConversationController {
   }
 
   async handleFinalTranscript(transcript: string, speechEndAt: number | null) {
-    if (!this.active || this.processingTurn) {
+    if (!this.active || this.processingTurn || this.previewing) {
       return;
     }
 
@@ -804,6 +863,7 @@ export class VoiceConversationController {
         locallyCancelledOrderIds: this.cb.getLocallyCancelledOrderIds?.() ?? [],
         voiceSettings: {
           tone: liveSettings.tone,
+          replyLength: liveSettings.replyLength,
         },
         signal: abortController.signal,
         timeoutMs: this.cb.chatTimeoutMs,
@@ -903,6 +963,8 @@ export class VoiceConversationController {
       this.activeTts.cancel();
       this.activeTts = null;
     }
+
+    this.stopVoicePreview();
 
     this.cb.supervisor.stopAll();
     this.cb.onStatusChange('Idle');

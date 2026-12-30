@@ -413,3 +413,26 @@ select {
   gap: 0.4rem;
   margin-bottom: 0.4rem;
 }
+
+.voice-list {
+  list-style: none;
+  margin: 0 0 0.4rem;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.voice-item-row {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.voice-item-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

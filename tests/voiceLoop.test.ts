@@ -8,12 +8,16 @@ import {
   UTTERANCE_SETTLE_MS,
   VoiceConversationController,
   capConversationHistory,
+  computeWatchdogMs,
   requestChatReply,
   speakWithWatchdog,
   type RecognitionInstanceLike,
   type TtsDriver,
 } from '../src/call/voiceLoop.ts';
-import { selectFemaleVoiceForText } from '../src/speech/voiceSelector.ts';
+import {
+  getHindiVoiceNotice,
+  selectFemaleVoiceForText,
+} from '../src/speech/voiceSelector.ts';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -991,9 +995,93 @@ test('Live mid-call speed and tone changes take effect from Aria very next reply
   await controller.handleFinalTranscript('Repeat that formally', 200);
   await new Promise((r) => setTimeout(r, 15));
 
-  assert.deepStrictEqual(seenPayloads[0].voiceSettings, { tone: 'Friendly' });
-  assert.deepStrictEqual(seenPayloads[1].voiceSettings, { tone: 'Formal' });
+  assert.deepStrictEqual(seenPayloads[0].voiceSettings, {
+    tone: 'Friendly',
+    replyLength: 'Short',
+  });
+  assert.deepStrictEqual(seenPayloads[1].voiceSettings, {
+    tone: 'Formal',
+    replyLength: 'Short',
+  });
   // Greeting (1.1), Turn 1 (1.1), Turn 2 (0.7)
   assert.deepStrictEqual(spokenRates, [1.1, 1.1, 0.7]);
+  controller.endSession();
+});
+
+test('computeWatchdogMs scales cleanly at 0.7x, preferredVoiceName honors approved voices, and playVoicePreview pauses active mic', async () => {
+  // Long sentence (~220 chars) at 0.7x must NOT be cut off at old 25s cap
+  const longSentence = 'A'.repeat(220);
+  const watchdog07 = computeWatchdogMs(longSentence, 0.7);
+  assert.ok(watchdog07 > 55000, `Expected > 55000ms at 0.7x, got ${watchdog07}`);
+
+  const voices = [
+    { name: 'Microsoft Heera - English (India)', lang: 'en-IN' },
+    { name: 'Google हिन्दी', lang: 'hi-IN' },
+  ];
+  assert.match(getHindiVoiceNotice(voices) ?? '', /Only 1 approved Hindi female voice/i);
+  const chosenGoogle = selectFemaleVoiceForText('Hello there', voices, 'Google हिन्दी');
+  assert.strictEqual(chosenGoogle.voice?.name, 'Google हिन्दी');
+  // Devanagari still refuses Heera even if preferredVoiceName is Heera
+  const hindiSafe = selectFemaleVoiceForText('नमस्ते', voices, 'Microsoft Heera - English (India)');
+  assert.strictEqual(hindiSafe.voice?.name, 'Google हिन्दी');
+
+  // Voice preview during active call pauses supervisor before speaking and resumes after finish
+  let pausedDuringSpeak = false;
+  let previewEndHandler: (() => void) | null = null;
+  const supervisor = new RecognitionSupervisor({
+    createRecognition: (h) => ({
+      start: () => h.onStart(),
+      stop: () => h.onEnd(),
+      abort: () => undefined,
+    }),
+    onListeningChange: () => undefined,
+    onFinalTranscript: () => undefined,
+    onInterimTranscript: () => undefined,
+    onMicStatus: () => undefined,
+  });
+
+  const controller = new VoiceConversationController({
+    supervisor,
+    resumeDelayMs: 5,
+    getTtsDriverForText: () => ({
+      rate: 1.1,
+      warning: null,
+      driver: {
+        speakChunk: (_t, h) => {
+          h.onStart();
+          h.onEnd();
+        },
+        cancel: () => undefined,
+      },
+    }),
+    onStatusChange: () => undefined,
+    onMessagesChange: () => undefined,
+    onError: () => undefined,
+    onWarning: () => undefined,
+    onLatencyUpdate: () => undefined,
+  });
+
+  controller.startSession();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(supervisor.isPausedForTts(), false);
+
+  const startedPreview = controller.playVoicePreview(
+    'Hello preview',
+    {
+      speakChunk: (_text, handlers) => {
+        pausedDuringSpeak = supervisor.isPausedForTts();
+        handlers.onStart();
+        previewEndHandler = handlers.onEnd;
+      },
+      cancel: () => undefined,
+    },
+    1.1,
+  );
+  assert.strictEqual(startedPreview, true);
+  assert.strictEqual(pausedDuringSpeak, true);
+
+  previewEndHandler!();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(supervisor.isPausedForTts(), false);
   controller.endSession();
 });

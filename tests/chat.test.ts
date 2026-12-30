@@ -778,3 +778,29 @@ test('voiceSettings.tone validates options and injects distinct Formal and Empat
   assert.strictEqual(empatheticRes.httpStatus, 200);
   assert.match(sentSystemInstruction, /TONE — EMPATHETIC/);
 });
+
+test('voiceSettings.replyLength validates options and configures Detailed length prompt and token budget', async () => {
+  const invalidLen = await handleChatRequest({
+    rawBody: { message: 'Hello', voiceSettings: { replyLength: 'Novel' } },
+    apiKey: 'test-key',
+  });
+  assert.strictEqual(invalidLen.httpStatus, 400);
+
+  let sentBody: Record<string, unknown> = {};
+  const detailedRes = await handleChatRequest({
+    rawBody: { message: 'Shipping details?', voiceSettings: { replyLength: 'Detailed' } },
+    apiKey: 'test-key',
+    fetchImpl: async (_input, init) => {
+      sentBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      return Response.json({
+        candidates: [{ content: { parts: [{ text: 'Detailed shipping answer.' }] } }],
+      });
+    },
+  });
+  assert.strictEqual(detailedRes.httpStatus, 200);
+  const sysText =
+    ((sentBody.systemInstruction as { parts?: Array<{ text?: string }> })?.parts?.[0]?.text) ?? '';
+  const maxTokens = (sentBody.generationConfig as { maxOutputTokens?: number })?.maxOutputTokens;
+  assert.match(sysText, /REPLY LENGTH — DETAILED/);
+  assert.strictEqual(maxTokens, 380);
+});

@@ -37,12 +37,15 @@ export interface ChatTurn {
 }
 
 export type VoiceToneOption = 'Friendly' | 'Formal' | 'Empathetic';
+export type ReplyLengthOption = 'Short' | 'Detailed';
 
 export interface ServerVoiceSettings {
   tone: VoiceToneOption;
+  replyLength: ReplyLengthOption;
 }
 
 export const ALLOWED_TONES = new Set<VoiceToneOption>(['Friendly', 'Formal', 'Empathetic']);
+export const ALLOWED_REPLY_LENGTHS = new Set<ReplyLengthOption>(['Short', 'Detailed']);
 
 export interface ValidatedChatRequest {
   message: string;
@@ -165,6 +168,13 @@ function getToneInstruction(tone: VoiceToneOption): string {
   }
 }
 
+function getReplyLengthInstruction(replyLength: ReplyLengthOption): string {
+  if (replyLength === 'Detailed') {
+    return 'REPLY LENGTH — DETAILED: Provide 3 to 5 clear, complete spoken sentences explaining relevant policy rules, timeframes, and next steps clearly.';
+  }
+  return 'REPLY LENGTH — SHORT: Keep replies to 1 to 2 brief, crisp spoken sentences.';
+}
+
 function buildSystemPrompt(
   verifiedOrderId: string | null,
   rememberedOrderId: string | null,
@@ -194,10 +204,11 @@ function buildSystemPrompt(
       : '';
 
   return `You are Aria, a warm, clear, and brief customer support specialist for Aura Skincare.
-Keep replies natural for voice: 1 to 3 short sentences, plain conversational text without markdown, bullet points, or emojis.
+Keep replies natural for voice as plain conversational text without markdown, bullet points, or emojis.
 Reply in the same language the customer uses (English, Hindi, or Hinglish).
 
 ${getToneInstruction(voiceSettings.tone)}
+${getReplyLengthInstruction(voiceSettings.replyLength)}
 
 AURA SKINCARE OFFICIAL POLICIES (Section 5 — FOLLOW STRICTLY):
 1. Shipping: Free on orders of ₹499 and above. Below ₹499, shipping is ₹50. Delivery takes 3–5 business days.
@@ -307,6 +318,7 @@ export function validateChatRequest(
   }
 
   let tone: VoiceToneOption = 'Friendly';
+  let replyLength: ReplyLengthOption = 'Short';
   if (body.voiceSettings !== undefined) {
     if (typeof body.voiceSettings !== 'object' || body.voiceSettings === null || Array.isArray(body.voiceSettings)) {
       return { ok: false, error: 'voiceSettings must be an object.' };
@@ -317,6 +329,15 @@ export function validateChatRequest(
         return { ok: false, error: 'voiceSettings.tone must be Friendly, Formal, or Empathetic.' };
       }
       tone = rawSettings.tone as VoiceToneOption;
+    }
+    if (rawSettings.replyLength !== undefined) {
+      if (
+        typeof rawSettings.replyLength !== 'string' ||
+        !ALLOWED_REPLY_LENGTHS.has(rawSettings.replyLength as ReplyLengthOption)
+      ) {
+        return { ok: false, error: 'voiceSettings.replyLength must be Short or Detailed.' };
+      }
+      replyLength = rawSettings.replyLength as ReplyLengthOption;
     }
   }
 
@@ -341,7 +362,7 @@ export function validateChatRequest(
       callSessionId,
       sessionToken,
       locallyCancelledOrderIds: [...new Set(locallyCancelledOrderIds)],
-      voiceSettings: { tone },
+      voiceSettings: { tone, replyLength },
       preferredModel,
       disableFallback,
     },
@@ -391,6 +412,7 @@ async function callGeminiOnce(params: {
   apiKey: string;
   systemPrompt: string;
   contents: GeminiContent[];
+  maxOutputTokens?: number;
   timeoutMs: number;
   fetchImpl: typeof fetch;
 }): Promise<SingleCallResult> {
@@ -411,7 +433,7 @@ async function callGeminiOnce(params: {
         tools: [ORDER_TOOLS],
         generationConfig: {
           temperature: 0.3,
-          maxOutputTokens: 220,
+          maxOutputTokens: params.maxOutputTokens ?? 220,
           thinkingConfig: {
             thinkingLevel: 'MINIMAL',
           },
@@ -478,6 +500,7 @@ async function callWithFallback(params: {
   apiKey: string;
   systemPrompt: string;
   contents: GeminiContent[];
+  maxOutputTokens?: number;
   primaryTimeoutMs: number;
   backupTimeoutMs: number;
   remainingBudgetMs: () => number;
@@ -494,6 +517,7 @@ async function callWithFallback(params: {
     apiKey: params.apiKey,
     systemPrompt: params.systemPrompt,
     contents: params.contents,
+    maxOutputTokens: params.maxOutputTokens,
     timeoutMs: firstBudget,
     fetchImpl: params.fetchImpl,
   });
@@ -529,6 +553,7 @@ async function callWithFallback(params: {
     apiKey: params.apiKey,
     systemPrompt: params.systemPrompt,
     contents: params.contents,
+    maxOutputTokens: params.maxOutputTokens,
     timeoutMs: secondBudget,
     fetchImpl: params.fetchImpl,
   });
@@ -835,6 +860,8 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
     },
   ];
 
+  const maxOutputTokens = validation.value.voiceSettings.replyLength === 'Detailed' ? 380 : 220;
+
   const firstTurn = await callWithFallback({
     primaryModel,
     backupModel,
@@ -842,6 +869,7 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
     apiKey,
     systemPrompt,
     contents: baseContents,
+    maxOutputTokens,
     primaryTimeoutMs,
     backupTimeoutMs,
     remainingBudgetMs,
@@ -1011,6 +1039,7 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
       wallNowMs,
     ),
     contents: secondContents,
+    maxOutputTokens,
     primaryTimeoutMs,
     backupTimeoutMs,
     remainingBudgetMs,

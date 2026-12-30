@@ -16,8 +16,10 @@ import {
 import { getSpeechRecognitionConstructor } from '../speech/speechTypes.ts';
 import { detectSpeechCapabilities } from '../speech/speechUtils.ts';
 import {
+  buildVoicePreviewText,
   getApprovedFemaleVoices,
   selectFemaleVoiceForText,
+  type VoiceOptionLike,
 } from '../speech/voiceSelector.ts';
 import {
   loadDemoOrders,
@@ -30,7 +32,10 @@ import type { VoiceSettings } from '../settings/voiceSettings.ts';
 
 export interface CallPanelProps {
   voiceSettings: VoiceSettings;
+  voices: readonly SpeechSynthesisVoice[];
   onCallActiveChange?: (active: boolean) => void;
+  onTurnBusyChange?: (busy: boolean) => void;
+  registerPreviewRunner?: (fn: ((voice: VoiceOptionLike) => void) | null) => void;
 }
 
 function getOrderStatusBadgeClass(status: AuraOrder['status']): string {
@@ -46,12 +51,23 @@ function getOrderStatusBadgeClass(status: AuraOrder['status']): string {
   }
 }
 
-export function CallPanel({ voiceSettings, onCallActiveChange }: CallPanelProps) {
+export function CallPanel({
+  voiceSettings,
+  voices,
+  onCallActiveChange,
+  onTurnBusyChange,
+  registerPreviewRunner,
+}: CallPanelProps) {
   const [coordinator] = useState(() => new CallStartCoordinator());
   const voiceSettingsRef = useRef<VoiceSettings>(voiceSettings);
   useEffect(() => {
     voiceSettingsRef.current = voiceSettings;
   }, [voiceSettings]);
+
+  const voicesRef = useRef<readonly SpeechSynthesisVoice[]>(voices);
+  useEffect(() => {
+    voicesRef.current = voices;
+  }, [voices]);
 
   const capabilities = useMemo(
     () =>
@@ -79,9 +95,6 @@ export function CallPanel({ voiceSettings, onCallActiveChange }: CallPanelProps)
     result: ParsedStatusResult | null;
   }>({ checking: true, result: null });
 
-  const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
-  const voicesRef = useRef<SpeechSynthesisVoice[]>([]);
-
   const [turnStatus, setTurnStatus] = useState<
     'Idle' | 'Listening' | 'Thinking' | 'Speaking' | 'Resuming mic'
   >('Idle');
@@ -105,22 +118,6 @@ export function CallPanel({ voiceSettings, onCallActiveChange }: CallPanelProps)
   const [orderState, setOrderState] = useState(() => loadDemoOrders());
 
   const controllerRef = useRef<VoiceConversationController | null>(null);
-
-  useEffect(() => {
-    if (!capabilities.hasSynthesis) {
-      return;
-    }
-    const loadVoices = () => {
-      const list = window.speechSynthesis.getVoices();
-      voicesRef.current = list;
-      setVoices(list);
-    };
-    loadVoices();
-    window.speechSynthesis.addEventListener('voiceschanged', loadVoices);
-    return () => {
-      window.speechSynthesis.removeEventListener('voiceschanged', loadVoices);
-    };
-  }, [capabilities.hasSynthesis]);
 
   const approvedFemaleVoices = useMemo(() => getApprovedFemaleVoices(voices), [voices]);
 
@@ -205,7 +202,11 @@ export function CallPanel({ voiceSettings, onCallActiveChange }: CallPanelProps)
               ? window.speechSynthesis.getVoices()
               : [];
 
-        const selection = selectFemaleVoiceForText(text, currentVoices);
+        const selection = selectFemaleVoiceForText(
+          text,
+          currentVoices,
+          voiceSettingsRef.current.preferredVoiceName,
+        );
         if (!selection.canSpeak || !selection.voice) {
           return {
             driver: null,
@@ -355,12 +356,56 @@ export function CallPanel({ voiceSettings, onCallActiveChange }: CallPanelProps)
     controllerRef.current?.clearSessionToken();
   }, []);
 
+  useEffect(() => {
+    if (!registerPreviewRunner) {
+      return;
+    }
+    registerPreviewRunner((voiceOption) => {
+      if (!capabilities.hasSynthesis || !controllerRef.current) {
+        return;
+      }
+      const matched =
+        voicesRef.current.find(
+          (v) => v.name === voiceOption.name && v.lang === voiceOption.lang,
+        ) ?? null;
+      if (!matched) {
+        return;
+      }
+      const previewText = buildVoicePreviewText(matched);
+      const previewRate = voiceSettingsRef.current.speed;
+      const driver: TtsDriver = {
+        speakChunk: (chunkText, handlers) => {
+          window.speechSynthesis.cancel();
+          const utterance = new SpeechSynthesisUtterance(chunkText);
+          utterance.voice = matched;
+          utterance.lang = matched.lang;
+          utterance.rate = voiceSettingsRef.current.speed;
+          utterance.onstart = () => handlers.onStart();
+          utterance.onend = () => handlers.onEnd();
+          utterance.onerror = (ev) => handlers.onError(ev.error);
+          window.speechSynthesis.speak(utterance);
+        },
+        cancel: () => {
+          window.speechSynthesis.cancel();
+        },
+      };
+      controllerRef.current.playVoicePreview(previewText, driver, previewRate);
+    });
+    return () => {
+      registerPreviewRunner(null);
+    };
+  }, [capabilities.hasSynthesis, registerPreviewRunner]);
+
   const isChecking = snapshot.phase === 'checking';
   const isActive = snapshot.phase === 'active';
 
   useEffect(() => {
     onCallActiveChange?.(isActive || isChecking);
   }, [isActive, isChecking, onCallActiveChange]);
+
+  useEffect(() => {
+    onTurnBusyChange?.(isActive && (turnStatus === 'Thinking' || turnStatus === 'Speaking'));
+  }, [isActive, turnStatus, onTurnBusyChange]);
 
   const statusBadgeText = serverProbe.checking
     ? 'Checking server...'
