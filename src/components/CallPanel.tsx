@@ -1,11 +1,23 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CallStartCoordinator,
   fetchStatusHealth,
   type CallSessionSnapshot,
   type ParsedStatusResult,
 } from '../call/callState.ts';
+import {
+  DEFAULT_STT_LANG,
+  RecognitionSupervisor,
+  VoiceConversationController,
+  type ConversationMessage,
+  type TtsDriver,
+} from '../call/voiceLoop.ts';
+import { getSpeechRecognitionConstructor } from '../speech/speechTypes.ts';
 import { detectSpeechCapabilities } from '../speech/speechUtils.ts';
+import {
+  getApprovedFemaleVoices,
+  selectFemaleVoiceForText,
+} from '../speech/voiceSelector.ts';
 
 export function CallPanel() {
   const [coordinator] = useState(() => new CallStartCoordinator());
@@ -36,6 +48,164 @@ export function CallPanel() {
     result: ParsedStatusResult | null;
   }>({ checking: true, result: null });
 
+  const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
+  const voicesRef = useRef<SpeechSynthesisVoice[]>([]);
+
+  const [turnStatus, setTurnStatus] = useState<'Idle' | 'Listening' | 'Thinking' | 'Speaking'>(
+    'Idle',
+  );
+  const [interimText, setInterimText] = useState('');
+  const [messages, setMessages] = useState<ConversationMessage[]>([]);
+  const [chatError, setChatError] = useState<string | null>(null);
+  const [voiceWarning, setVoiceWarning] = useState<string | null>(null);
+  const [micWarning, setMicWarning] = useState<string | null>(null);
+  const [lastLatency, setLastLatency] = useState<{
+    model: string;
+    serverLatencyMs: number;
+    totalLatencyMs: number;
+  } | null>(null);
+
+  const controllerRef = useRef<VoiceConversationController | null>(null);
+
+  useEffect(() => {
+    if (!capabilities.hasSynthesis) {
+      return;
+    }
+    const loadVoices = () => {
+      const list = window.speechSynthesis.getVoices();
+      voicesRef.current = list;
+      setVoices(list);
+    };
+    loadVoices();
+    window.speechSynthesis.addEventListener('voiceschanged', loadVoices);
+    return () => {
+      window.speechSynthesis.removeEventListener('voiceschanged', loadVoices);
+    };
+  }, [capabilities.hasSynthesis]);
+
+  const approvedFemaleVoices = useMemo(() => getApprovedFemaleVoices(voices), [voices]);
+
+  useEffect(() => {
+    const supervisor = new RecognitionSupervisor({
+      createRecognition: (handlers) => {
+        const Ctor = getSpeechRecognitionConstructor();
+        if (!Ctor) {
+          return null;
+        }
+        const rec = new Ctor();
+        rec.lang = DEFAULT_STT_LANG;
+        rec.continuous = true;
+        rec.interimResults = true;
+        rec.maxAlternatives = 1;
+
+        rec.onstart = () => handlers.onStart();
+        rec.onspeechend = () => handlers.onSpeechEnd();
+        rec.onresult = (event) => {
+          for (let i = event.resultIndex; i < event.results.length; i++) {
+            const result = event.results[i];
+            const alt = result?.[0];
+            if (!result || !alt) {
+              continue;
+            }
+            if (result.isFinal) {
+              handlers.onFinalTranscript(alt.transcript);
+            } else {
+              handlers.onInterimTranscript(alt.transcript);
+            }
+          }
+        };
+        rec.onerror = (event) => handlers.onError(event.error);
+        rec.onend = () => handlers.onEnd();
+        return rec;
+      },
+      onListeningChange: (listening) => {
+        if (listening && controllerRef.current?.isActive()) {
+          setTurnStatus((current) => (current === 'Idle' ? 'Listening' : current));
+        }
+      },
+      onInterimTranscript: (text) => {
+        setInterimText(text);
+      },
+      onFinalTranscript: (transcript, speechEndAt) => {
+        setInterimText('');
+        void controllerRef.current?.handleFinalTranscript(transcript, speechEndAt);
+      },
+      onMicStatus: (msg, isFatal) => {
+        setMicWarning(msg);
+        if (isFatal) {
+          setTurnStatus('Idle');
+        }
+      },
+    });
+
+    const controller = new VoiceConversationController({
+      supervisor,
+      getTtsDriverForText: (text) => {
+        const currentVoices =
+          voicesRef.current.length > 0
+            ? voicesRef.current
+            : capabilities.hasSynthesis
+              ? window.speechSynthesis.getVoices()
+              : [];
+
+        const selection = selectFemaleVoiceForText(text, currentVoices);
+        if (!selection.canSpeak || !selection.voice) {
+          return {
+            driver: null,
+            rate: 1.0,
+            warning: selection.warning,
+          };
+        }
+
+        const chosenVoice = selection.voice;
+        const driver: TtsDriver = {
+          speakChunk: (chunkText, handlers) => {
+            window.speechSynthesis.cancel();
+            const utterance = new SpeechSynthesisUtterance(chunkText);
+            utterance.voice = chosenVoice;
+            utterance.lang = chosenVoice.lang;
+            utterance.rate = 1.0;
+            utterance.onstart = () => handlers.onStart();
+            utterance.onend = () => handlers.onEnd();
+            utterance.onerror = (ev) => handlers.onError(ev.error);
+            window.speechSynthesis.speak(utterance);
+          },
+          cancel: () => {
+            window.speechSynthesis.cancel();
+          },
+        };
+
+        return {
+          driver,
+          rate: 1.0,
+          warning: null,
+        };
+      },
+      onStatusChange: (status) => {
+        setTurnStatus(status);
+      },
+      onMessagesChange: (next) => {
+        setMessages(next);
+      },
+      onError: (err) => {
+        setChatError(err);
+      },
+      onWarning: (warn) => {
+        setVoiceWarning(warn);
+      },
+      onLatencyUpdate: (info) => {
+        setLastLatency(info);
+      },
+    });
+
+    controllerRef.current = controller;
+
+    return () => {
+      controller.endSession();
+      controllerRef.current = null;
+    };
+  }, [capabilities.hasSynthesis]);
+
   const runServerCheck = useCallback(async () => {
     setServerProbe((prev) => ({ checking: true, result: prev.result }));
     const result = await fetchStatusHealth();
@@ -43,16 +213,17 @@ export function CallPanel() {
   }, []);
 
   useEffect(() => {
-    const controller = new AbortController();
-    void fetchStatusHealth(controller.signal).then((result) => {
-      if (!controller.signal.aborted) {
+    const statusAbort = new AbortController();
+    void fetchStatusHealth(statusAbort.signal).then((result) => {
+      if (!statusAbort.signal.aborted) {
         setServerProbe({ checking: false, result });
       }
     });
 
     return () => {
-      controller.abort();
+      statusAbort.abort();
       coordinator.endCall();
+      controllerRef.current?.endSession();
       if ('speechSynthesis' in window) {
         window.speechSynthesis.cancel();
       }
@@ -60,35 +231,46 @@ export function CallPanel() {
   }, [coordinator]);
 
   const handleStartCall = useCallback(() => {
-    void coordinator.startCall({
-      hasSpeechSupport,
-      checkStatus: async (signal) => {
-        const result = await fetchStatusHealth(signal);
-        if (!signal.aborted) {
-          setServerProbe({ checking: false, result });
+    setChatError(null);
+    setVoiceWarning(null);
+    setMicWarning(null);
+    setInterimText('');
+    setLastLatency(null);
+
+    void coordinator
+      .startCall({
+        hasSpeechSupport,
+        checkStatus: async (signal) => {
+          const result = await fetchStatusHealth(signal);
+          if (!signal.aborted) {
+            setServerProbe({ checking: false, result });
+          }
+          return result;
+        },
+        requestMicPermission: async () => {
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          return {
+            release: () => {
+              for (const track of stream.getTracks()) {
+                track.stop();
+              }
+            },
+          };
+        },
+        onStateChange: (next) => {
+          setSnapshot(next);
+        },
+      })
+      .then((outcome) => {
+        if (outcome.started) {
+          controllerRef.current?.startSession();
         }
-        return result;
-      },
-      requestMicPermission: async () => {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        return {
-          release: () => {
-            for (const track of stream.getTracks()) {
-              track.stop();
-            }
-          },
-        };
-      },
-      onStateChange: (next) => {
-        setSnapshot(next);
-      },
-    });
+      });
   }, [coordinator, hasSpeechSupport]);
 
   const handleEndCall = useCallback(() => {
-    if ('speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
-    }
+    controllerRef.current?.endSession();
+    setInterimText('');
     coordinator.endCall((next) => {
       setSnapshot(next);
     });
@@ -110,7 +292,7 @@ export function CallPanel() {
       case 'checking':
         return snapshot.checkingStep ?? 'Connecting...';
       case 'active':
-        return 'Call Active (Voice pipeline ready — two-way chat connects in Task 2.2)';
+        return turnStatus;
       case 'ended':
         return 'Call Ended';
       case 'error':
@@ -125,7 +307,8 @@ export function CallPanel() {
           <div>
             <h2>Aria — Aura Skincare Voice Support</h2>
             <p className="muted">
-              Start a call to test server readiness and microphone access before talking with Aria.
+              Click Start Call and speak naturally. Recognition uses en-IN for now; temporary echo
+              guard pauses the mic while Aria speaks (barge-in is scheduled for Task 2.5).
             </p>
           </div>
           <div className="server-status-group">
@@ -143,7 +326,7 @@ export function CallPanel() {
             <button
               type="button"
               className="btn"
-              disabled={serverProbe.checking || isChecking}
+              disabled={serverProbe.checking || isChecking || isActive}
               onClick={() => {
                 void runServerCheck();
               }}
@@ -173,7 +356,20 @@ export function CallPanel() {
           <span className="call-status-pill">
             <strong>Status:</strong> {callStatusLabel}
           </span>
+          <span className="muted small">
+            Female voices available: {approvedFemaleVoices.length}
+          </span>
         </div>
+
+        {lastLatency && (
+          <p className="metrics-line">
+            <strong>Last reply:</strong> {lastLatency.totalLatencyMs} ms (last words → first sound)
+            {' | '}
+            <strong>Server:</strong> {lastLatency.serverLatencyMs} ms
+            {' | '}
+            <strong>Model:</strong> <code>{lastLatency.model}</code>
+          </p>
+        )}
 
         {!hasSpeechSupport && (
           <p className="alert fail">
@@ -182,17 +378,55 @@ export function CallPanel() {
           </p>
         )}
 
+        {voices.length > 0 && approvedFemaleVoices.length === 0 && (
+          <p className="alert warn">
+            No approved female voice was found on this browser. Audio playback will be skipped
+            instead of using an unapproved voice.
+          </p>
+        )}
+
         {serverProbe.result && !serverProbe.result.ok && snapshot.phase !== 'error' && (
           <p className="alert fail">{serverProbe.result.error}</p>
         )}
 
         {snapshot.errorMessage && <p className="alert fail">{snapshot.errorMessage}</p>}
+        {chatError && <p className="alert fail">{chatError}</p>}
+        {voiceWarning && <p className="alert warn">{voiceWarning}</p>}
+        {micWarning && <p className="alert warn">{micWarning}</p>}
 
-        {isActive && (
-          <p className="alert ok">
-            Microphone permission granted and server verified. Click End Call anytime to disconnect.
+        {interimText && (
+          <p className="interim-box">
+            <strong>Listening:</strong> {interimText}
           </p>
         )}
+
+        <div className="transcript-section">
+          <h3>Conversation ({messages.length})</h3>
+          {messages.length === 0 ? (
+            <p className="muted small">No messages yet. Click Start Call to begin.</p>
+          ) : (
+            <ul className="log-list">
+              {messages.map((msg) => (
+                <li key={msg.id}>
+                  <span className="mono">[{msg.timestamp}]</span>{' '}
+                  <strong>{msg.speaker === 'aria' ? 'Aria' : 'Customer'}:</strong> {msg.text}
+                  {msg.model && (
+                    <span className="muted small">
+                      {' '}
+                      — {msg.model}
+                      {msg.totalLatencyMs !== undefined ? ` (${msg.totalLatencyMs} ms total` : ''}
+                      {msg.serverLatencyMs !== undefined
+                        ? `, ${msg.serverLatencyMs} ms server)`
+                        : msg.totalLatencyMs !== undefined
+                          ? ')'
+                          : ''}
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
       </div>
     </section>
   );

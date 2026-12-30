@@ -1,0 +1,770 @@
+import { decideAutoRestart, mapSpeechError, splitIntoSentences } from '../speech/speechUtils.ts';
+
+export const FIXED_GREETING_TEXT =
+  "Hello! I'm Aria from Aura Skincare support. How can I help you today?";
+
+export const BROWSER_CHAT_TIMEOUT_MS = 8000;
+export const MAX_CLIENT_HISTORY_TURNS = 10;
+export const POST_TTS_RESUME_DELAY_MS = 300;
+export const DEFAULT_STT_LANG = 'en-IN';
+
+export interface ChatTurnPayload {
+  role: 'user' | 'model';
+  text: string;
+}
+
+export interface ChatApiSuccess {
+  ok: true;
+  reply: string;
+  model: string;
+  fallbackUsed: boolean;
+  serverLatencyMs: number;
+}
+
+export interface ChatApiFailure {
+  ok: false;
+  error: string;
+  cancelled?: boolean;
+}
+
+export type ChatApiOutcome = ChatApiSuccess | ChatApiFailure;
+
+export function capConversationHistory(
+  turns: readonly ChatTurnPayload[],
+  maxTurns = MAX_CLIENT_HISTORY_TURNS,
+): ChatTurnPayload[] {
+  if (maxTurns <= 0) {
+    return [];
+  }
+  return turns
+    .slice(-maxTurns)
+    .map((turn) => ({ role: turn.role, text: turn.text.trim() }))
+    .filter((turn) => turn.text.length > 0);
+}
+
+export async function requestChatReply(params: {
+  message: string;
+  history: readonly ChatTurnPayload[];
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<ChatApiOutcome> {
+  const fetchImpl = params.fetchImpl ?? globalThis.fetch;
+  const timeoutMs = params.timeoutMs ?? BROWSER_CHAT_TIMEOUT_MS;
+  const timeoutController = new AbortController();
+  const onParentAbort = () => timeoutController.abort('caller_cancelled');
+
+  if (params.signal) {
+    if (params.signal.aborted) {
+      return { ok: false, error: 'Call ended before request started.', cancelled: true };
+    }
+    params.signal.addEventListener('abort', onParentAbort, { once: true });
+  }
+
+  let timedOut = false;
+  const timer = globalThis.setTimeout(() => {
+    timedOut = true;
+    timeoutController.abort('timeout');
+  }, timeoutMs);
+
+  try {
+    const response = await fetchImpl('/api/chat', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        message: params.message,
+        history: capConversationHistory(params.history, MAX_CLIENT_HISTORY_TURNS),
+      }),
+      signal: timeoutController.signal,
+    });
+
+    const contentType = response.headers.get('content-type') ?? '';
+    if (!contentType.toLowerCase().includes('application/json')) {
+      return {
+        ok: false,
+        error:
+          'Server endpoint /api/chat did not return JSON (if running locally, use "npx vercel dev").',
+      };
+    }
+
+    const data = (await response.json()) as Record<string, unknown>;
+    if (response.ok && data.ok === true && typeof data.reply === 'string') {
+      return {
+        ok: true,
+        reply: data.reply,
+        model: typeof data.model === 'string' ? data.model : 'unknown',
+        fallbackUsed: data.fallbackUsed === true,
+        serverLatencyMs: typeof data.serverLatencyMs === 'number' ? data.serverLatencyMs : 0,
+      };
+    }
+
+    return {
+      ok: false,
+      error:
+        typeof data.error === 'string' && data.error.trim()
+          ? data.error
+          : `Chat request failed (HTTP ${response.status}).`,
+    };
+  } catch {
+    if (params.signal?.aborted) {
+      return { ok: false, error: 'Request cancelled because call ended.', cancelled: true };
+    }
+    if (timedOut) {
+      return {
+        ok: false,
+        error: `Aria took too long to respond (timed out after ${timeoutMs} ms). Please try again.`,
+      };
+    }
+    return {
+      ok: false,
+      error: 'Network error reaching /api/chat. Check your internet connection and retry.',
+    };
+  } finally {
+    globalThis.clearTimeout(timer);
+    params.signal?.removeEventListener('abort', onParentAbort);
+  }
+}
+
+export interface WatchdogSpeechChunk {
+  text: string;
+  onstart: (() => void) | null;
+  onend: (() => void) | null;
+  onerror: ((errorCode: string) => void) | null;
+}
+
+export interface TtsDriver {
+  speakChunk: (
+    text: string,
+    handlers: {
+      onStart: () => void;
+      onEnd: () => void;
+      onError: (code: string) => void;
+    },
+  ) => void;
+  cancel: () => void;
+}
+
+export function computeWatchdogMs(chunkText: string, rate = 1.0): number {
+  const safeRate = Math.max(0.5, rate);
+  return Math.max(4500, Math.min(25000, Math.round((chunkText.length * 140) / safeRate) + 2500));
+}
+
+/**
+ * Speaks text sentence-by-sentence with a per-chunk watchdog timer so stuck
+ * Chrome SpeechSynthesis callbacks never freeze the call in Speaking state.
+ */
+export function speakWithWatchdog(params: {
+  text: string;
+  rate?: number;
+  driver: TtsDriver;
+  watchdogMsOverride?: number;
+  onFirstSound?: () => void;
+  onComplete: (info: { watchdogTriggered: boolean; cancelled: boolean }) => void;
+}): { cancel: () => void } {
+  const chunks = splitIntoSentences(params.text);
+  if (chunks.length === 0) {
+    params.onComplete({ watchdogTriggered: false, cancelled: false });
+    return { cancel: () => undefined };
+  }
+
+  let cancelled = false;
+  let firstSoundReported = false;
+  let watchdogTriggered = false;
+  let activeTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+  let finished = false;
+
+  const clearWatchdog = () => {
+    if (activeTimer !== null) {
+      globalThis.clearTimeout(activeTimer);
+      activeTimer = null;
+    }
+  };
+
+  const finishOnce = (info: { watchdogTriggered: boolean; cancelled: boolean }) => {
+    if (finished) {
+      return;
+    }
+    finished = true;
+    clearWatchdog();
+    params.onComplete(info);
+  };
+
+  const playChunk = (index: number) => {
+    if (cancelled || finished) {
+      return;
+    }
+    if (index >= chunks.length) {
+      finishOnce({ watchdogTriggered, cancelled: false });
+      return;
+    }
+
+    const chunk = chunks[index];
+    const watchdogMs =
+      params.watchdogMsOverride ?? computeWatchdogMs(chunk, params.rate ?? 1.0);
+    let settled = false;
+
+    const advance = () => {
+      if (settled || cancelled || finished) {
+        return;
+      }
+      settled = true;
+      clearWatchdog();
+      playChunk(index + 1);
+    };
+
+    activeTimer = globalThis.setTimeout(() => {
+      if (settled || cancelled || finished) {
+        return;
+      }
+      settled = true;
+      watchdogTriggered = true;
+      params.driver.cancel();
+      finishOnce({ watchdogTriggered: true, cancelled: false });
+    }, watchdogMs);
+
+    params.driver.speakChunk(chunk, {
+      onStart: () => {
+        if (cancelled || finished) {
+          return;
+        }
+        if (!firstSoundReported) {
+          firstSoundReported = true;
+          params.onFirstSound?.();
+        }
+      },
+      onEnd: advance,
+      onError: () => {
+        advance();
+      },
+    });
+  };
+
+  playChunk(0);
+
+  return {
+    cancel: () => {
+      if (cancelled || finished) {
+        return;
+      }
+      cancelled = true;
+      clearWatchdog();
+      params.driver.cancel();
+      finishOnce({ watchdogTriggered: false, cancelled: true });
+    },
+  };
+}
+
+export interface RecognitionInstanceLike {
+  start: () => void;
+  stop: () => void;
+  abort: () => void;
+}
+
+export interface RecognitionSupervisorCallbacks {
+  createRecognition: (handlers: {
+    onStart: () => void;
+    onSpeechEnd: () => void;
+    onFinalTranscript: (transcript: string) => void;
+    onInterimTranscript: (transcript: string) => void;
+    onError: (errorCode: string) => void;
+    onEnd: () => void;
+  }) => RecognitionInstanceLike | null;
+  onListeningChange: (listening: boolean) => void;
+  onSpeechEnd?: () => void;
+  onFinalTranscript: (transcript: string, speechEndAt: number | null) => void;
+  onInterimTranscript: (transcript: string) => void;
+  onMicStatus: (statusMessage: string | null, isFatalError: boolean) => void;
+  restartDelayMs?: number;
+  maxRestarts?: number;
+}
+
+/**
+ * Keeps Chrome SpeechRecognition alive across the full call.
+ * Intentional pauses during Aria's TTS do NOT count against the unexpected-restart cap,
+ * and successful recognized speech resets the unexpected-restart counter to 0.
+ */
+export class RecognitionSupervisor {
+  private readonly callbacks: RecognitionSupervisorCallbacks;
+  private callActive = false;
+  private pausedForTts = false;
+  private instance: RecognitionInstanceLike | null = null;
+  private consecutiveRestarts = 0;
+  private lastErrorCode: string | null = null;
+  private restartTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+  private speechEndAt: number | null = null;
+
+  constructor(callbacks: RecognitionSupervisorCallbacks) {
+    this.callbacks = callbacks;
+  }
+
+  getRestartCount(): number {
+    return this.consecutiveRestarts;
+  }
+
+  isPausedForTts(): boolean {
+    return this.pausedForTts;
+  }
+
+  startCallListening(options?: { startPaused?: boolean }) {
+    this.callActive = true;
+    this.pausedForTts = options?.startPaused === true;
+    this.consecutiveRestarts = 0;
+    this.lastErrorCode = null;
+    this.callbacks.onMicStatus(null, false);
+    if (!this.pausedForTts) {
+      this.launch();
+    }
+  }
+
+  pauseForTts() {
+    if (!this.callActive) {
+      return;
+    }
+    this.pausedForTts = true;
+    this.clearRestartTimer();
+    const current = this.instance;
+    this.instance = null;
+    if (current) {
+      try {
+        current.stop();
+      } catch {
+        // Ignore stop errors if already ended
+      }
+    }
+    this.callbacks.onListeningChange(false);
+  }
+
+  resumeAfterTts() {
+    if (!this.callActive) {
+      return;
+    }
+    this.pausedForTts = false;
+    this.lastErrorCode = null;
+    if (!this.instance) {
+      this.launch();
+    }
+  }
+
+  stopAll() {
+    this.callActive = false;
+    this.pausedForTts = false;
+    this.clearRestartTimer();
+    const current = this.instance;
+    this.instance = null;
+    if (current) {
+      try {
+        current.abort();
+      } catch {
+        // Ignore abort errors
+      }
+    }
+    this.callbacks.onListeningChange(false);
+  }
+
+  private clearRestartTimer() {
+    if (this.restartTimer !== null) {
+      globalThis.clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
+  }
+
+  private launch() {
+    if (!this.callActive || this.pausedForTts) {
+      return;
+    }
+
+    const created = this.callbacks.createRecognition({
+      onStart: () => {
+        if (!this.callActive || this.pausedForTts) {
+          return;
+        }
+        this.lastErrorCode = null;
+        this.callbacks.onListeningChange(true);
+      },
+      onSpeechEnd: () => {
+        this.speechEndAt = performance.now();
+        this.callbacks.onSpeechEnd?.();
+      },
+      onInterimTranscript: (transcript) => {
+        if (!this.callActive || this.pausedForTts) {
+          return;
+        }
+        this.callbacks.onInterimTranscript(transcript);
+      },
+      onFinalTranscript: (transcript) => {
+        if (!this.callActive || this.pausedForTts) {
+          return;
+        }
+        const trimmed = transcript.trim();
+        if (!trimmed) {
+          return;
+        }
+        this.consecutiveRestarts = 0;
+        this.lastErrorCode = null;
+        this.callbacks.onMicStatus(null, false);
+        const endAt = this.speechEndAt;
+        this.speechEndAt = null;
+        this.callbacks.onFinalTranscript(trimmed, endAt);
+      },
+      onError: (errorCode) => {
+        this.lastErrorCode = errorCode;
+        if (
+          errorCode === 'not-allowed' ||
+          errorCode === 'service-not-allowed' ||
+          errorCode === 'audio-capture' ||
+          errorCode === 'language-not-supported'
+        ) {
+          this.callActive = false;
+          this.instance = null;
+          this.callbacks.onListeningChange(false);
+          this.callbacks.onMicStatus(mapSpeechError(errorCode), true);
+        }
+      },
+      onEnd: () => {
+        this.instance = null;
+        this.callbacks.onListeningChange(false);
+
+        if (!this.callActive) {
+          return;
+        }
+
+        // Intentional pause while Aria speaks must never consume restart attempts.
+        if (this.pausedForTts) {
+          return;
+        }
+
+        const decision = decideAutoRestart({
+          userActive: true,
+          lastErrorCode: this.lastErrorCode,
+          consecutiveRestarts: this.consecutiveRestarts,
+          maxRestarts: this.callbacks.maxRestarts,
+        });
+
+        if (decision.shouldRestart) {
+          this.consecutiveRestarts = decision.nextCount;
+          this.clearRestartTimer();
+          this.restartTimer = globalThis.setTimeout(() => {
+            if (this.callActive && !this.pausedForTts) {
+              this.launch();
+            }
+          }, this.callbacks.restartDelayMs ?? 200);
+        } else {
+          this.callActive = false;
+          const msg =
+            this.lastErrorCode && this.lastErrorCode !== 'no-speech'
+              ? mapSpeechError(this.lastErrorCode)
+              : 'Microphone recognition paused after silence limit. Click End Call and Start Call to resume.';
+          this.callbacks.onMicStatus(msg, true);
+        }
+      },
+    });
+
+    if (!created) {
+      this.callActive = false;
+      this.callbacks.onMicStatus(
+        'Browser speech recognition is unavailable. Please use Google Chrome.',
+        true,
+      );
+      return;
+    }
+
+    this.instance = created;
+    try {
+      created.start();
+    } catch {
+      this.instance = null;
+      this.callbacks.onMicStatus('Could not start microphone recognition.', true);
+    }
+  }
+}
+
+export interface ConversationMessage {
+  id: number;
+  speaker: 'customer' | 'aria';
+  text: string;
+  timestamp: string;
+  model?: string;
+  serverLatencyMs?: number;
+  totalLatencyMs?: number;
+}
+
+export interface VoiceConversationCallbacks {
+  supervisor: RecognitionSupervisor;
+  getTtsDriverForText: (text: string) => {
+    driver: TtsDriver | null;
+    rate: number;
+    warning: string | null;
+  };
+  fetchImpl?: typeof fetch;
+  chatTimeoutMs?: number;
+  resumeDelayMs?: number;
+  nowMs?: () => number;
+  onStatusChange: (status: 'Listening' | 'Thinking' | 'Speaking' | 'Idle') => void;
+  onMessagesChange: (messages: ConversationMessage[]) => void;
+  onError: (error: string | null) => void;
+  onWarning: (warning: string | null) => void;
+  onLatencyUpdate: (info: {
+    model: string;
+    serverLatencyMs: number;
+    totalLatencyMs: number;
+  }) => void;
+}
+
+/**
+ * Coordinates one full voice call: fixed greeting, turn history (<=10),
+ * browser timeout, TTS watchdog, latency measurement, and clean End Call abort.
+ */
+export class VoiceConversationController {
+  private readonly cb: VoiceConversationCallbacks;
+  private active = false;
+  private generation = 0;
+  private nextMsgId = 1;
+  private history: ChatTurnPayload[] = [];
+  private messages: ConversationMessage[] = [];
+  private inFlightAbort: AbortController | null = null;
+  private activeTts: { cancel: () => void } | null = null;
+  private resumeTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+  private processingTurn = false;
+
+  constructor(cb: VoiceConversationCallbacks) {
+    this.cb = cb;
+  }
+
+  isActive(): boolean {
+    return this.active;
+  }
+
+  startSession() {
+    this.endSession();
+    this.active = true;
+    this.generation += 1;
+    const myGen = this.generation;
+    this.history = [];
+    this.messages = [];
+    this.processingTurn = false;
+    this.cb.onError(null);
+    this.cb.onWarning(null);
+    this.cb.onMessagesChange([]);
+
+    this.addMessage('aria', FIXED_GREETING_TEXT);
+    this.history.push({ role: 'model', text: FIXED_GREETING_TEXT });
+
+    // Arm supervisor paused while fixed greeting speaks, then resume listening cleanly.
+    this.cb.supervisor.startCallListening({ startPaused: true });
+    this.speakReply(myGen, FIXED_GREETING_TEXT, null, null);
+  }
+
+  async handleFinalTranscript(transcript: string, speechEndAt: number | null) {
+    if (!this.active || this.processingTurn) {
+      return;
+    }
+
+    const trimmed = transcript.trim();
+    if (!trimmed) {
+      return;
+    }
+
+    const myGen = this.generation;
+    const nowFn = this.cb.nowMs ?? (() => performance.now());
+    const lastWordsAt = speechEndAt ?? nowFn();
+
+    this.processingTurn = true;
+    this.cb.onError(null);
+    this.cb.supervisor.pauseForTts();
+    this.cb.onStatusChange('Thinking');
+
+    const recentHistory = capConversationHistory(this.history, MAX_CLIENT_HISTORY_TURNS);
+    this.addMessage('customer', trimmed);
+
+    const abortController = new AbortController();
+    this.inFlightAbort = abortController;
+
+    const outcome = await requestChatReply({
+      message: trimmed,
+      history: recentHistory,
+      signal: abortController.signal,
+      timeoutMs: this.cb.chatTimeoutMs,
+      fetchImpl: this.cb.fetchImpl,
+    });
+
+    if (this.inFlightAbort === abortController) {
+      this.inFlightAbort = null;
+    }
+
+    if (!this.active || this.generation !== myGen) {
+      this.processingTurn = false;
+      return;
+    }
+
+    if (!outcome.ok) {
+      this.processingTurn = false;
+      if (!outcome.cancelled) {
+        this.cb.onError(outcome.error);
+      }
+      this.scheduleResume(myGen);
+      return;
+    }
+
+    this.history = capConversationHistory(
+      [
+        ...recentHistory,
+        { role: 'user', text: trimmed },
+        { role: 'model', text: outcome.reply },
+      ],
+      MAX_CLIENT_HISTORY_TURNS,
+    );
+
+    this.speakReply(myGen, outcome.reply, lastWordsAt, {
+      model: outcome.model,
+      serverLatencyMs: outcome.serverLatencyMs,
+    });
+  }
+
+  endSession() {
+    this.active = false;
+    this.generation += 1;
+    this.processingTurn = false;
+
+    if (this.resumeTimer !== null) {
+      globalThis.clearTimeout(this.resumeTimer);
+      this.resumeTimer = null;
+    }
+
+    if (this.inFlightAbort) {
+      this.inFlightAbort.abort('call_ended');
+      this.inFlightAbort = null;
+    }
+
+    if (this.activeTts) {
+      this.activeTts.cancel();
+      this.activeTts = null;
+    }
+
+    this.cb.supervisor.stopAll();
+    this.cb.onStatusChange('Idle');
+  }
+
+  private addMessage(
+    speaker: 'customer' | 'aria',
+    text: string,
+    meta?: { model?: string; serverLatencyMs?: number; totalLatencyMs?: number },
+  ) {
+    const entry: ConversationMessage = {
+      id: this.nextMsgId++,
+      speaker,
+      text,
+      timestamp: new Date().toLocaleTimeString('en-IN', { hour12: false }),
+      model: meta?.model,
+      serverLatencyMs: meta?.serverLatencyMs,
+      totalLatencyMs: meta?.totalLatencyMs,
+    };
+    this.messages = [...this.messages, entry];
+    this.cb.onMessagesChange(this.messages);
+  }
+
+  private updateMessageLatency(msgId: number, totalLatencyMs: number) {
+    this.messages = this.messages.map((m) =>
+      m.id === msgId ? { ...m, totalLatencyMs } : m,
+    );
+    this.cb.onMessagesChange(this.messages);
+  }
+
+  private speakReply(
+    myGen: number,
+    text: string,
+    lastWordsAt: number | null,
+    serverMeta: { model: string; serverLatencyMs: number } | null,
+  ) {
+    if (!this.active || this.generation !== myGen) {
+      this.processingTurn = false;
+      return;
+    }
+
+    const nowFn = this.cb.nowMs ?? (() => performance.now());
+    const ttsPlan = this.cb.getTtsDriverForText(text);
+
+    if (ttsPlan.warning) {
+      this.cb.onWarning(ttsPlan.warning);
+    } else {
+      this.cb.onWarning(null);
+    }
+
+    const msgId = this.nextMsgId;
+    if (serverMeta) {
+      this.addMessage('aria', text, {
+        model: serverMeta.model,
+        serverLatencyMs: serverMeta.serverLatencyMs,
+      });
+    }
+
+    if (!ttsPlan.driver) {
+      this.processingTurn = false;
+      this.scheduleResume(myGen);
+      return;
+    }
+
+    this.cb.supervisor.pauseForTts();
+    this.cb.onStatusChange('Speaking');
+
+    let completed = false;
+    let ttsHandle: { cancel: () => void } | null = null;
+    ttsHandle = speakWithWatchdog({
+      text,
+      rate: ttsPlan.rate,
+      driver: ttsPlan.driver,
+      onFirstSound: () => {
+        if (!this.active || this.generation !== myGen) {
+          return;
+        }
+        if (lastWordsAt !== null && serverMeta) {
+          const totalLatencyMs = Math.max(0, Math.round(nowFn() - lastWordsAt));
+          this.updateMessageLatency(msgId, totalLatencyMs);
+          this.cb.onLatencyUpdate({
+            model: serverMeta.model,
+            serverLatencyMs: serverMeta.serverLatencyMs,
+            totalLatencyMs,
+          });
+        }
+      },
+      onComplete: ({ watchdogTriggered, cancelled }) => {
+        completed = true;
+        if (ttsHandle && this.activeTts === ttsHandle) {
+          this.activeTts = null;
+        }
+        if (cancelled || !this.active || this.generation !== myGen) {
+          this.processingTurn = false;
+          return;
+        }
+        if (watchdogTriggered) {
+          this.cb.onWarning(
+            'Speech synthesis took too long without finishing; microphone listening resumed.',
+          );
+        }
+        this.processingTurn = false;
+        this.scheduleResume(myGen);
+      },
+    });
+
+    if (!completed) {
+      this.activeTts = ttsHandle;
+    }
+  }
+
+  private scheduleResume(myGen: number) {
+    if (this.resumeTimer !== null) {
+      globalThis.clearTimeout(this.resumeTimer);
+    }
+    const delay = this.cb.resumeDelayMs ?? POST_TTS_RESUME_DELAY_MS;
+    this.resumeTimer = globalThis.setTimeout(() => {
+      this.resumeTimer = null;
+      if (!this.active || this.generation !== myGen) {
+        return;
+      }
+      this.cb.supervisor.resumeAfterTts();
+      this.cb.onStatusChange('Listening');
+    }, delay);
+  }
+}

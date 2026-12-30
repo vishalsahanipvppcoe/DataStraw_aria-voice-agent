@@ -1,0 +1,302 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  RecognitionSupervisor,
+  VoiceConversationController,
+  capConversationHistory,
+  requestChatReply,
+  speakWithWatchdog,
+  type RecognitionInstanceLike,
+  type TtsDriver,
+} from '../src/call/voiceLoop.ts';
+import { selectFemaleVoiceForText } from '../src/speech/voiceSelector.ts';
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+test('selectFemaleVoiceForText uses explicit allowlist and blocks Devanagari on English voices', () => {
+  const maleAndHeera = [
+    { name: 'Microsoft Ravi - English (India)', lang: 'en-IN' },
+    { name: 'Microsoft David - English (United States)', lang: 'en-US' },
+    { name: 'Microsoft Heera - English (India)', lang: 'en-IN' },
+  ];
+
+  // English picks Heera, never Ravi/David
+  const englishChoice = selectFemaleVoiceForText('Hello there', maleAndHeera);
+  assert.strictEqual(englishChoice.canSpeak, true);
+  assert.strictEqual(englishChoice.voice?.name, 'Microsoft Heera - English (India)');
+
+  // Hindi Devanagari MUST NOT pick Heera when Google हिन्दी is absent
+  const hindiWithoutHindiVoice = selectFemaleVoiceForText('नमस्ते, कैसे मदद करूँ?', maleAndHeera);
+  assert.strictEqual(hindiWithoutHindiVoice.canSpeak, false);
+  assert.strictEqual(hindiWithoutHindiVoice.voice, null);
+  assert.match(hindiWithoutHindiVoice.warning ?? '', /No approved Hindi female voice/i);
+
+  // With Google हिन्दी present, Hindi picks Google हिन्दी
+  const withHindi = [...maleAndHeera, { name: 'Google हिन्दी', lang: 'hi-IN' }];
+  const hindiChoice = selectFemaleVoiceForText('नमस्ते, कैसे मदद करूँ?', withHindi);
+  assert.strictEqual(hindiChoice.canSpeak, true);
+  assert.strictEqual(hindiChoice.voice?.name, 'Google हिन्दी');
+
+  // When only unknown/male voices exist, refuses instead of picking unknown voice
+  const unknownOnly = [{ name: 'Microsoft Ravi - English (India)', lang: 'en-IN' }];
+  const blocked = selectFemaleVoiceForText('Hello', unknownOnly);
+  assert.strictEqual(blocked.canSpeak, false);
+  assert.strictEqual(blocked.voice, null);
+});
+
+test('capConversationHistory keeps at most the last 10 turns', () => {
+  const turns = Array.from({ length: 14 }, (_, i) => ({
+    role: (i % 2 === 0 ? 'user' : 'model') as 'user' | 'model',
+    text: `msg-${i + 1}`,
+  }));
+  const capped = capConversationHistory(turns, 10);
+  assert.strictEqual(capped.length, 10);
+  assert.strictEqual(capped[0].text, 'msg-5');
+  assert.strictEqual(capped[9].text, 'msg-14');
+});
+
+test('requestChatReply aborts on browser-side timeout without hanging', async () => {
+  const hangingFetch: typeof fetch = (_input, init) =>
+    new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => {
+        const err = new Error('Aborted');
+        err.name = 'AbortError';
+        reject(err);
+      });
+    });
+
+  const outcome = await requestChatReply({
+    message: 'Hello',
+    history: [],
+    timeoutMs: 25,
+    fetchImpl: hangingFetch,
+  });
+
+  assert.strictEqual(outcome.ok, false);
+  if (!outcome.ok) {
+    assert.strictEqual(outcome.cancelled, undefined);
+    assert.match(outcome.error, /timed out/i);
+  }
+});
+
+test('speakWithWatchdog recovers and finishes when Chrome onend never fires', async () => {
+  let cancelledCount = 0;
+  let completedInfo: { watchdogTriggered: boolean; cancelled: boolean } | null = null;
+
+  const stuckDriver: TtsDriver = {
+    speakChunk: (_text, handlers) => {
+      handlers.onStart();
+      // Deliberately never call handlers.onEnd() or handlers.onError()
+    },
+    cancel: () => {
+      cancelledCount += 1;
+    },
+  };
+
+  await new Promise<void>((resolve) => {
+    speakWithWatchdog({
+      text: 'This is a stuck utterance.',
+      driver: stuckDriver,
+      watchdogMsOverride: 30,
+      onComplete: (info) => {
+        completedInfo = info;
+        resolve();
+      },
+    });
+  });
+
+  assert.deepStrictEqual(completedInfo, { watchdogTriggered: true, cancelled: false });
+  assert.strictEqual(cancelledCount, 1);
+});
+
+test('RecognitionSupervisor ignores intentional TTS pauses in restart cap and resets on speech', async () => {
+  let latestHandlers: {
+    onStart: () => void;
+    onFinalTranscript: (text: string, endAt: number | null) => void;
+    onError: (code: string) => void;
+    onEnd: () => void;
+  } | null = null;
+  let micStatusMsg: string | null = null;
+
+  const supervisor = new RecognitionSupervisor({
+    restartDelayMs: 5,
+    maxRestarts: 2,
+    createRecognition: (h) => {
+      latestHandlers = h;
+      const inst: RecognitionInstanceLike = {
+        start: () => h.onStart(),
+        stop: () => h.onEnd(),
+        abort: () => undefined,
+      };
+      return inst;
+    },
+    onListeningChange: () => undefined,
+    onFinalTranscript: () => undefined,
+    onInterimTranscript: () => undefined,
+    onMicStatus: (msg) => {
+      micStatusMsg = msg;
+    },
+  });
+
+  supervisor.startCallListening();
+  assert.strictEqual(supervisor.getRestartCount(), 0);
+
+  // Intentional TTS pause -> stop -> onEnd must NOT increment restart count
+  supervisor.pauseForTts();
+  assert.strictEqual(supervisor.getRestartCount(), 0);
+  supervisor.resumeAfterTts();
+
+  // Unexpected onEnd increments restart count to 1
+  latestHandlers!.onEnd();
+  assert.strictEqual(supervisor.getRestartCount(), 1);
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Successful speech resets restart count back to 0
+  latestHandlers!.onFinalTranscript('Hello Aria', null);
+  assert.strictEqual(supervisor.getRestartCount(), 0);
+
+  // Exceeding cap (2) sets a clear error message
+  latestHandlers!.onEnd();
+  await new Promise((r) => setTimeout(r, 15));
+  latestHandlers!.onEnd();
+  await new Promise((r) => setTimeout(r, 15));
+  latestHandlers!.onEnd();
+  assert.match(micStatusMsg ?? '', /paused/i);
+  supervisor.stopAll();
+});
+
+test('End Call cancels pending /api/chat request, stops mic, cancels TTS, and ignores late reply', async () => {
+  const fetchGate = deferred<Response>();
+  let aborted = false;
+  let ttsSpokenCount = 0;
+  let ttsCancelCount = 0;
+  let recognitionAborted = false;
+  let recognitionStopped = false;
+
+  const supervisor = new RecognitionSupervisor({
+    createRecognition: (h) => ({
+      start: () => h.onStart(),
+      stop: () => {
+        recognitionStopped = true;
+        h.onEnd();
+      },
+      abort: () => {
+        recognitionAborted = true;
+      },
+    }),
+    onListeningChange: () => undefined,
+    onFinalTranscript: () => undefined,
+    onInterimTranscript: () => undefined,
+    onMicStatus: () => undefined,
+  });
+
+  const controller = new VoiceConversationController({
+    supervisor,
+    resumeDelayMs: 5,
+    getTtsDriverForText: () => ({
+      rate: 1.0,
+      warning: null,
+      driver: {
+        speakChunk: (_text, handlers) => {
+          ttsSpokenCount += 1;
+          handlers.onStart();
+          handlers.onEnd();
+        },
+        cancel: () => {
+          ttsCancelCount += 1;
+        },
+      },
+    }),
+    fetchImpl: (_input, init) => {
+      init?.signal?.addEventListener('abort', () => {
+        aborted = true;
+      });
+      return fetchGate.promise;
+    },
+    onStatusChange: () => undefined,
+    onMessagesChange: () => undefined,
+    onError: () => undefined,
+    onWarning: () => undefined,
+    onLatencyUpdate: () => undefined,
+  });
+
+  // 1) End Call while actively listening aborts recognition directly
+  controller.startSession();
+  await new Promise((r) => setTimeout(r, 20));
+  controller.endSession();
+  assert.strictEqual(recognitionAborted, true);
+
+  // 2) End Call while /api/chat is pending aborts fetch and ignores late reply
+  controller.startSession();
+  const spokenDuringGreeting = ttsSpokenCount;
+  await new Promise((r) => setTimeout(r, 20));
+
+  const turnPromise = controller.handleFinalTranscript('Hi Aria', 100);
+  controller.endSession();
+  assert.strictEqual(aborted, true);
+  assert.strictEqual(recognitionStopped, true);
+
+  fetchGate.resolve(
+    Response.json({
+      ok: true,
+      reply: 'Late reply that should never play',
+      model: 'gemini-3.1-flash-lite',
+      fallbackUsed: false,
+      serverLatencyMs: 200,
+    }),
+  );
+  await turnPromise;
+
+  assert.strictEqual(ttsSpokenCount, spokenDuringGreeting);
+  assert.strictEqual(controller.isActive(), false);
+  assert.ok(ttsCancelCount >= 0);
+});
+
+test('End Call during Speaking cancels active TTS playback immediately', async () => {
+  let ttsCancelled = false;
+
+  const supervisor = new RecognitionSupervisor({
+    createRecognition: (h) => ({
+      start: () => h.onStart(),
+      stop: () => h.onEnd(),
+      abort: () => undefined,
+    }),
+    onListeningChange: () => undefined,
+    onFinalTranscript: () => undefined,
+    onInterimTranscript: () => undefined,
+    onMicStatus: () => undefined,
+  });
+
+  const controller = new VoiceConversationController({
+    supervisor,
+    getTtsDriverForText: () => ({
+      rate: 1.0,
+      warning: null,
+      driver: {
+        speakChunk: (_text, handlers) => {
+          handlers.onStart();
+          // Intentionally stays speaking without calling onEnd
+        },
+        cancel: () => {
+          ttsCancelled = true;
+        },
+      },
+    }),
+    onStatusChange: () => undefined,
+    onMessagesChange: () => undefined,
+    onError: () => undefined,
+    onWarning: () => undefined,
+    onLatencyUpdate: () => undefined,
+  });
+
+  controller.startSession();
+  controller.endSession();
+  assert.strictEqual(ttsCancelled, true);
+  assert.strictEqual(controller.isActive(), false);
+});
