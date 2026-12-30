@@ -36,12 +36,21 @@ export interface ChatTurn {
   text: string;
 }
 
+export type VoiceToneOption = 'Friendly' | 'Formal' | 'Empathetic';
+
+export interface ServerVoiceSettings {
+  tone: VoiceToneOption;
+}
+
+export const ALLOWED_TONES = new Set<VoiceToneOption>(['Friendly', 'Formal', 'Empathetic']);
+
 export interface ValidatedChatRequest {
   message: string;
   history: ChatTurn[];
   callSessionId: string;
   sessionToken: string | null;
   locallyCancelledOrderIds: string[];
+  voiceSettings: ServerVoiceSettings;
   preferredModel: string;
   disableFallback: boolean;
 }
@@ -144,10 +153,23 @@ const ORDER_TOOLS = {
   ],
 };
 
+function getToneInstruction(tone: VoiceToneOption): string {
+  switch (tone) {
+    case 'Formal':
+      return 'TONE — FORMAL: Speak in a polished, courteous, and structured business tone. Avoid contractions or casual slang (say "I would be glad to assist you", "Certainly", "Thank you for confirming").';
+    case 'Empathetic':
+      return 'TONE — EMPATHETIC: Lead with genuine warmth and reassurance acknowledging how the customer feels (e.g. "I completely understand how frustrating that can feel, let us sort this out right away") while still following every policy rule.';
+    case 'Friendly':
+    default:
+      return 'TONE — FRIENDLY: Sound upbeat, approachable, and conversational with natural warmth (e.g. "Happy to help!", "Let me check that for you right away!").';
+  }
+}
+
 function buildSystemPrompt(
   verifiedOrderId: string | null,
   rememberedOrderId: string | null,
   cancelledOrderIds: readonly string[],
+  voiceSettings: ServerVoiceSettings,
   nowMs: number,
 ): string {
   const verifiedOrder = verifiedOrderId
@@ -174,6 +196,8 @@ function buildSystemPrompt(
   return `You are Aria, a warm, clear, and brief customer support specialist for Aura Skincare.
 Keep replies natural for voice: 1 to 3 short sentences, plain conversational text without markdown, bullet points, or emojis.
 Reply in the same language the customer uses (English, Hindi, or Hinglish).
+
+${getToneInstruction(voiceSettings.tone)}
 
 AURA SKINCARE OFFICIAL POLICIES (Section 5 — FOLLOW STRICTLY):
 1. Shipping: Free on orders of ₹499 and above. Below ₹499, shipping is ₹50. Delivery takes 3–5 business days.
@@ -282,6 +306,20 @@ export function validateChatRequest(
     }
   }
 
+  let tone: VoiceToneOption = 'Friendly';
+  if (body.voiceSettings !== undefined) {
+    if (typeof body.voiceSettings !== 'object' || body.voiceSettings === null || Array.isArray(body.voiceSettings)) {
+      return { ok: false, error: 'voiceSettings must be an object.' };
+    }
+    const rawSettings = body.voiceSettings as Record<string, unknown>;
+    if (rawSettings.tone !== undefined) {
+      if (typeof rawSettings.tone !== 'string' || !ALLOWED_TONES.has(rawSettings.tone as VoiceToneOption)) {
+        return { ok: false, error: 'voiceSettings.tone must be Friendly, Formal, or Empathetic.' };
+      }
+      tone = rawSettings.tone as VoiceToneOption;
+    }
+  }
+
   let preferredModel = PRIMARY_MODEL;
   if (body.preferredModel !== undefined) {
     if (typeof body.preferredModel !== 'string' || !ALLOWED_MODELS.has(body.preferredModel)) {
@@ -303,6 +341,7 @@ export function validateChatRequest(
       callSessionId,
       sessionToken,
       locallyCancelledOrderIds: [...new Set(locallyCancelledOrderIds)],
+      voiceSettings: { tone },
       preferredModel,
       disableFallback,
     },
@@ -781,6 +820,7 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
     sessionState.verifiedOrderId,
     sessionState.rememberedOrderId,
     mergedCancelledIds(),
+    validation.value.voiceSettings,
     wallNowMs,
   );
 
@@ -967,6 +1007,7 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
       sessionState.verifiedOrderId,
       sessionState.rememberedOrderId,
       mergedCancelledIds(),
+      validation.value.voiceSettings,
       wallNowMs,
     ),
     contents: secondContents,

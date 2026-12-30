@@ -1,5 +1,9 @@
 import { decideAutoRestart, mapSpeechError, splitIntoSentences } from '../speech/speechUtils.ts';
 import type { HumanHandoffRecord } from '../../shared/orderTools.ts';
+import {
+  DEFAULT_VOICE_SETTINGS,
+  type VoiceSettings,
+} from '../settings/voiceSettings.ts';
 
 export const FIXED_GREETING_TEXT =
   "Hello! I'm Aria from Aura Skincare support. How can I help you today?";
@@ -61,6 +65,7 @@ export async function requestChatReply(params: {
   callSessionId?: string;
   sessionToken?: string | null;
   locallyCancelledOrderIds?: readonly string[];
+  voiceSettings?: Partial<VoiceSettings>;
   signal?: AbortSignal;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
@@ -98,6 +103,7 @@ export async function requestChatReply(params: {
         ...(params.locallyCancelledOrderIds && params.locallyCancelledOrderIds.length > 0
           ? { locallyCancelledOrderIds: params.locallyCancelledOrderIds }
           : {}),
+        ...(params.voiceSettings ? { voiceSettings: params.voiceSettings } : {}),
       }),
       signal: timeoutController.signal,
     });
@@ -683,6 +689,7 @@ export interface VoiceConversationCallbacks {
   }) => void;
   getLocallyCancelledOrderIds?: () => string[];
   onOrderCancelled?: (orderId: string) => void;
+  getVoiceSettings?: () => VoiceSettings;
 }
 
 /**
@@ -787,6 +794,7 @@ export class VoiceConversationController {
     this.inFlightAbort = abortController;
 
     let outcome: ChatApiOutcome;
+    const liveSettings = this.cb.getVoiceSettings?.() ?? DEFAULT_VOICE_SETTINGS;
     try {
       outcome = await requestChatReply({
         message: trimmed,
@@ -794,6 +802,9 @@ export class VoiceConversationController {
         callSessionId: this.callSessionId,
         sessionToken: this.sessionToken,
         locallyCancelledOrderIds: this.cb.getLocallyCancelledOrderIds?.() ?? [],
+        voiceSettings: {
+          tone: liveSettings.tone,
+        },
         signal: abortController.signal,
         timeoutMs: this.cb.chatTimeoutMs,
         fetchImpl: this.cb.fetchImpl,

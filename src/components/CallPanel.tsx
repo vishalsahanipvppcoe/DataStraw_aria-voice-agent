@@ -26,6 +26,12 @@ import {
 } from '../orders/orderStore.ts';
 import type { AuraOrder } from '../../shared/orders.ts';
 import type { HumanHandoffRecord } from '../../shared/orderTools.ts';
+import type { VoiceSettings } from '../settings/voiceSettings.ts';
+
+export interface CallPanelProps {
+  voiceSettings: VoiceSettings;
+  onCallActiveChange?: (active: boolean) => void;
+}
 
 function getOrderStatusBadgeClass(status: AuraOrder['status']): string {
   switch (status) {
@@ -40,8 +46,12 @@ function getOrderStatusBadgeClass(status: AuraOrder['status']): string {
   }
 }
 
-export function CallPanel() {
+export function CallPanel({ voiceSettings, onCallActiveChange }: CallPanelProps) {
   const [coordinator] = useState(() => new CallStartCoordinator());
+  const voiceSettingsRef = useRef<VoiceSettings>(voiceSettings);
+  useEffect(() => {
+    voiceSettingsRef.current = voiceSettings;
+  }, [voiceSettings]);
 
   const capabilities = useMemo(
     () =>
@@ -205,13 +215,14 @@ export function CallPanel() {
         }
 
         const chosenVoice = selection.voice;
+        const activeRate = voiceSettingsRef.current.speed;
         const driver: TtsDriver = {
           speakChunk: (chunkText, handlers) => {
             window.speechSynthesis.cancel();
             const utterance = new SpeechSynthesisUtterance(chunkText);
             utterance.voice = chosenVoice;
             utterance.lang = chosenVoice.lang;
-            utterance.rate = 1.0;
+            utterance.rate = voiceSettingsRef.current.speed;
             utterance.onstart = () => handlers.onStart();
             utterance.onend = () => handlers.onEnd();
             utterance.onerror = (ev) => handlers.onError(ev.error);
@@ -224,7 +235,7 @@ export function CallPanel() {
 
         return {
           driver,
-          rate: 1.0,
+          rate: activeRate,
           warning: null,
         };
       },
@@ -255,6 +266,7 @@ export function CallPanel() {
         const saved = saveDemoOrderStatus(orderId, 'Cancelled');
         setOrderState({ orders: saved.orders, storageWarning: saved.storageWarning });
       },
+      getVoiceSettings: () => voiceSettingsRef.current,
     });
 
     controllerRef.current = controller;
@@ -345,6 +357,10 @@ export function CallPanel() {
 
   const isChecking = snapshot.phase === 'checking';
   const isActive = snapshot.phase === 'active';
+
+  useEffect(() => {
+    onCallActiveChange?.(isActive || isChecking);
+  }, [isActive, isChecking, onCallActiveChange]);
 
   const statusBadgeText = serverProbe.checking
     ? 'Checking server...'

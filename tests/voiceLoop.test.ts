@@ -919,3 +919,81 @@ test('VoiceConversationController captures structured handoff record for call re
   assert.strictEqual(controller.getHandoff(), null);
   controller.endSession();
 });
+
+test('Live mid-call speed and tone changes take effect from Aria very next reply', async () => {
+  const seenPayloads: Array<Record<string, unknown>> = [];
+  const spokenRates: number[] = [];
+  let liveSettings = {
+    speed: 1.1,
+    tone: 'Friendly' as 'Friendly' | 'Formal' | 'Empathetic',
+    preferredVoiceName: '',
+    language: 'Auto-detect' as const,
+    replyLength: 'Short' as const,
+    customInstructions: '',
+  };
+
+  const supervisor = new RecognitionSupervisor({
+    createRecognition: (h) => ({
+      start: () => h.onStart(),
+      stop: () => h.onEnd(),
+      abort: () => undefined,
+    }),
+    onListeningChange: () => undefined,
+    onFinalTranscript: () => undefined,
+    onInterimTranscript: () => undefined,
+    onMicStatus: () => undefined,
+  });
+
+  const controller = new VoiceConversationController({
+    supervisor,
+    resumeDelayMs: 5,
+    getVoiceSettings: () => liveSettings,
+    getTtsDriverForText: () => {
+      const rateAtSpeak = liveSettings.speed;
+      spokenRates.push(rateAtSpeak);
+      return {
+        rate: rateAtSpeak,
+        warning: null,
+        driver: {
+          speakChunk: (_text, handlers) => {
+            handlers.onStart();
+            handlers.onEnd();
+          },
+          cancel: () => undefined,
+        },
+      };
+    },
+    fetchImpl: async (_input, init) => {
+      seenPayloads.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+      return Response.json({
+        ok: true,
+        reply: 'Shipping is free on orders above 499.',
+        model: 'gemini-3.1-flash-lite',
+        fallbackUsed: false,
+        serverLatencyMs: 80,
+      });
+    },
+    onStatusChange: () => undefined,
+    onMessagesChange: () => undefined,
+    onError: () => undefined,
+    onWarning: () => undefined,
+    onLatencyUpdate: () => undefined,
+  });
+
+  controller.startSession();
+  await new Promise((r) => setTimeout(r, 15));
+  await controller.handleFinalTranscript('Shipping policy?', 100);
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Mutate speed and tone in the middle of the active call
+  liveSettings = { ...liveSettings, speed: 0.7, tone: 'Formal' };
+
+  await controller.handleFinalTranscript('Repeat that formally', 200);
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.deepStrictEqual(seenPayloads[0].voiceSettings, { tone: 'Friendly' });
+  assert.deepStrictEqual(seenPayloads[1].voiceSettings, { tone: 'Formal' });
+  // Greeting (1.1), Turn 1 (1.1), Turn 2 (0.7)
+  assert.deepStrictEqual(spokenRates, [1.1, 1.1, 0.7]);
+  controller.endSession();
+});

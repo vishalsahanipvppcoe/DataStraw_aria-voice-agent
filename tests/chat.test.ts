@@ -743,3 +743,38 @@ test('Remembered order ID never verifies, is replaced by a newly spoken ID, and 
   assert.match(turn3.body.reply, /unopened and unused/i);
   assert.ok(!/created your return/i.test(turn3.body.reply));
 });
+
+test('voiceSettings.tone validates options and injects distinct Formal and Empathetic wording rules', async () => {
+  const invalidTone = await handleChatRequest({
+    rawBody: { message: 'Hello', voiceSettings: { tone: 'Sarcastic' } },
+    apiKey: 'test-key',
+  });
+  assert.strictEqual(invalidTone.httpStatus, 400);
+
+  let sentSystemInstruction = '';
+  const mockFetch: typeof fetch = async (_input, init) => {
+    const parsed = JSON.parse(String(init?.body ?? '{}')) as {
+      systemInstruction?: { parts?: Array<{ text?: string }> };
+    };
+    sentSystemInstruction = parsed.systemInstruction?.parts?.[0]?.text ?? '';
+    return Response.json({
+      candidates: [{ content: { parts: [{ text: 'Certainly, I would be glad to assist you.' }] } }],
+    });
+  };
+
+  const formalRes = await handleChatRequest({
+    rawBody: { message: 'Shipping fee?', voiceSettings: { tone: 'Formal' } },
+    apiKey: 'test-key',
+    fetchImpl: mockFetch,
+  });
+  assert.strictEqual(formalRes.httpStatus, 200);
+  assert.match(sentSystemInstruction, /TONE — FORMAL/);
+
+  const empatheticRes = await handleChatRequest({
+    rawBody: { message: 'My toner broke', voiceSettings: { tone: 'Empathetic' } },
+    apiKey: 'test-key',
+    fetchImpl: mockFetch,
+  });
+  assert.strictEqual(empatheticRes.httpStatus, 200);
+  assert.match(sentSystemInstruction, /TONE — EMPATHETIC/);
+});
