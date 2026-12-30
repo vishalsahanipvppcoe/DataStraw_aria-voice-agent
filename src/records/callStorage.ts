@@ -20,11 +20,15 @@ export type CallResolutionStatus = 'RESOLVED' | 'TRANSFERRED' | 'FAILED' | 'UNRE
 
 export type CallEndReason = 'completed' | 'failed_start' | 'dropped_error';
 
+export type CallChannel = 'voice' | 'typed' | 'voice_and_typed';
+
 export interface StructuredCallRecord {
   call_id: string;
   started_at: string;
   ended_at: string;
   end_reason: CallEndReason;
+  channel?: CallChannel;
+  ended_by_silence?: boolean;
   customer_intent: CallCustomerIntent;
   order_id: string | null;
   customer_verified: boolean;

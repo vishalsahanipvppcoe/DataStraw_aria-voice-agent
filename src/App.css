@@ -834,3 +834,141 @@ select {
   max-height: 260px;
   overflow: auto;
 }
+
+/* Manager Dashboard */
+.scope-banner {
+  margin: 0.45rem 0 0.9rem;
+  padding: 0.55rem 0.78rem;
+  border-radius: 8px;
+  background: #f3f5f3;
+  border: 1px solid #d9e2dc;
+  font-size: 0.83rem;
+  color: #36413b;
+}
+
+.dashboard-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+}
+
+.dashboard-kpi-card {
+  border: 1px solid #e4e3dc;
+  background: #faf9f5;
+  border-radius: 10px;
+  padding: 0.8rem 0.9rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.kpi-label {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: #5b625e;
+}
+
+.kpi-value {
+  font-size: 1.65rem;
+  font-weight: 700;
+  color: #115e4b;
+  line-height: 1.2;
+}
+
+.kpi-sub {
+  font-size: 0.77rem;
+  color: #6b706c;
+}
+
+.kpi-split-values {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  font-size: 0.88rem;
+  color: #1f2421;
+  margin: 0.15rem 0;
+}
+
+.dashboard-section-box {
+  border: 1px solid #e4e3dc;
+  background: #faf9f5;
+  border-radius: 10px;
+  padding: 0.85rem 0.95rem;
+}
+
+.reason-list,
+.followup-list {
+  list-style: none;
+  margin: 0.6rem 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.dashboard-reason-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.reason-label-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 0.84rem;
+}
+
+.reason-bar-track {
+  height: 8px;
+  background: #e7e5dc;
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.reason-bar-fill {
+  height: 100%;
+  background: #115e4b;
+  border-radius: 999px;
+}
+
+.followup-row {
+  width: 100%;
+  text-align: left;
+  border: 1px solid #dcdad0;
+  background: #ffffff;
+  border-radius: 8px;
+  padding: 0.6rem 0.75rem;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.followup-row:hover {
+  border-color: #115e4b;
+  background: #f4faf7;
+}
+
+.followup-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+}
+
+.followup-summary {
+  margin: 0.25rem 0;
+  color: #3f4642;
+}
+
+.followup-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  color: #6b706c;
+}
+
+.followup-open-link {
+  color: #115e4b;
+  font-weight: 600;
+}

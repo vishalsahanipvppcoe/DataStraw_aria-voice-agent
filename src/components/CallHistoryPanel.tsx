@@ -1,9 +1,12 @@
 import { useState } from 'react';
+import { formatChannelLabel } from '../dashboard/dashboardMetrics.ts';
 import type { StructuredCallRecord } from '../records/callStorage.ts';
 
 export interface CallHistoryPanelProps {
   records: readonly StructuredCallRecord[];
   storageWarning: string | null;
+  selectedCallId?: string | null;
+  onSelectCallId?: (callId: string) => void;
 }
 
 function formatResolutionBadgeClass(status: StructuredCallRecord['resolution_status']): string {
@@ -22,6 +25,8 @@ function formatResolutionBadgeClass(status: StructuredCallRecord['resolution_sta
 export function CallRecordDetailCard({ record }: { record: StructuredCallRecord }) {
   const structuredJson = {
     call_id: record.call_id,
+    channel: record.channel ?? 'voice',
+    ended_by_silence: record.ended_by_silence ?? false,
     customer_intent: record.customer_intent,
     order_id: record.order_id,
     customer_verified: record.customer_verified,
@@ -44,9 +49,12 @@ export function CallRecordDetailCard({ record }: { record: StructuredCallRecord 
             {record.customer_sentiment}
           </div>
         </div>
-        <span className={formatResolutionBadgeClass(record.resolution_status)}>
-          {record.resolution_status}
-        </span>
+        <div className="followup-badges">
+          <span className="badge neutral">{formatChannelLabel(record.channel)}</span>
+          <span className={formatResolutionBadgeClass(record.resolution_status)}>
+            {record.resolution_status}
+          </span>
+        </div>
       </div>
 
       <p className="small">
@@ -103,13 +111,24 @@ export function CallRecordDetailCard({ record }: { record: StructuredCallRecord 
   );
 }
 
-export function CallHistoryPanel({ records, storageWarning }: CallHistoryPanelProps) {
-  const [selectedCallId, setSelectedCallId] = useState<string | null>(
+export function CallHistoryPanel({
+  records,
+  storageWarning,
+  selectedCallId: controlledSelectedCallId,
+  onSelectCallId,
+}: CallHistoryPanelProps) {
+  const [internalSelectedCallId, setInternalSelectedCallId] = useState<string | null>(
     () => records[0]?.call_id ?? null,
   );
+  const effectiveSelectedCallId =
+    controlledSelectedCallId !== undefined ? controlledSelectedCallId : internalSelectedCallId;
+  const handleSelect = (callId: string) => {
+    setInternalSelectedCallId(callId);
+    onSelectCallId?.(callId);
+  };
 
   const activeRecord =
-    records.find((r) => r.call_id === selectedCallId) ?? records[0] ?? null;
+    records.find((r) => r.call_id === effectiveSelectedCallId) ?? records[0] ?? null;
 
   return (
     <section className="diag-card" aria-label="Call History">
@@ -139,12 +158,15 @@ export function CallHistoryPanel({ records, storageWarning }: CallHistoryPanelPr
                   <button
                     type="button"
                     className={isSelected ? 'history-item active' : 'history-item'}
-                    onClick={() => setSelectedCallId(rec.call_id)}
+                    onClick={() => handleSelect(rec.call_id)}
                   >
                     <div className="order-row-top">
                       <strong>{rec.call_id}</strong>
-                      <span className={formatResolutionBadgeClass(rec.resolution_status)}>
-                        {rec.resolution_status}
+                      <span className="followup-badges">
+                        <span className="badge neutral">{formatChannelLabel(rec.channel)}</span>
+                        <span className={formatResolutionBadgeClass(rec.resolution_status)}>
+                          {rec.resolution_status}
+                        </span>
                       </span>
                     </div>
                     <div className="small">

@@ -3,6 +3,7 @@ import './App.css';
 import { CallPanel } from './components/CallPanel.tsx';
 import { CallHistoryPanel } from './components/CallHistoryPanel.tsx';
 import { ControlPanel } from './components/ControlPanel.tsx';
+import { ManagerDashboard } from './components/ManagerDashboard.tsx';
 import { SpeechDiagnostics } from './components/SpeechDiagnostics.tsx';
 import {
   loadCallRecords,
@@ -16,10 +17,11 @@ import {
 } from './settings/voiceSettings.ts';
 import type { VoiceOptionLike } from './speech/voiceSelector.ts';
 
-type AppTab = 'call' | 'history' | 'diagnostics';
+type AppTab = 'call' | 'history' | 'dashboard' | 'diagnostics';
 
 export function App() {
   const [activeTab, setActiveTab] = useState<AppTab>('call');
+  const [selectedHistoryCallId, setSelectedHistoryCallId] = useState<string | null>(null);
   const [settingsState, setSettingsState] = useState(() => loadVoiceSettings());
   const [callHistoryState, setCallHistoryState] = useState<{
     records: StructuredCallRecord[];
@@ -75,6 +77,11 @@ export function App() {
     [],
   );
 
+  const handleOpenCallFromDashboard = useCallback((callId: string) => {
+    setSelectedHistoryCallId(callId);
+    setActiveTab('history');
+  }, []);
+
   return (
     <div className="app-container">
       <nav className="top-nav" aria-label="Workspace Views">
@@ -103,6 +110,13 @@ export function App() {
             onClick={() => setActiveTab('history')}
           >
             Call History ({callHistoryState.records.length})
+          </button>
+          <button
+            type="button"
+            className={activeTab === 'dashboard' ? 'btn active' : 'btn'}
+            onClick={() => setActiveTab('dashboard')}
+          >
+            Manager Dashboard
           </button>
           <button
             type="button"
@@ -142,6 +156,14 @@ export function App() {
         <CallHistoryPanel
           records={callHistoryState.records}
           storageWarning={callHistoryState.storageWarning}
+          selectedCallId={selectedHistoryCallId}
+          onSelectCallId={setSelectedHistoryCallId}
+        />
+      ) : activeTab === 'dashboard' ? (
+        <ManagerDashboard
+          records={callHistoryState.records}
+          storageWarning={callHistoryState.storageWarning}
+          onOpenCallRecord={handleOpenCallFromDashboard}
         />
       ) : (
         <SpeechDiagnostics />

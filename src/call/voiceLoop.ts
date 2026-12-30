@@ -79,6 +79,7 @@ export interface CallRecordSnapshotSource {
   language: SupportedReplyLanguage;
   voiceSettings: VoiceSettings;
   endedBySilence?: boolean;
+  channel?: 'voice' | 'typed' | 'voice_and_typed';
 }
 
 export interface ChatApiFailure {
@@ -1013,6 +1014,8 @@ export class VoiceConversationController {
   private readonly cb: VoiceConversationCallbacks;
   private active = false;
   private voiceEnabled = true;
+  private usedVoiceChannel = false;
+  private usedTypedChannel = false;
   private generation = 0;
   private nextMsgId = 1;
   private history: ChatTurnPayload[] = [];
@@ -1200,6 +1203,7 @@ export class VoiceConversationController {
       this.handleBargeIn();
     }
 
+    this.usedTypedChannel = true;
     await this.handleFinalTranscript(trimmed, null);
     return true;
   }
@@ -1292,6 +1296,11 @@ export class VoiceConversationController {
       language: this.detectedLanguage,
       voiceSettings: liveSettings,
       endedBySilence: this.endedBySilence,
+      channel: this.usedVoiceChannel
+        ? this.usedTypedChannel
+          ? 'voice_and_typed'
+          : 'voice'
+        : 'typed',
     };
   }
 
@@ -1310,6 +1319,8 @@ export class VoiceConversationController {
     this.endSession();
     this.active = true;
     this.voiceEnabled = options?.voiceEnabled !== false;
+    this.usedVoiceChannel = this.voiceEnabled;
+    this.usedTypedChannel = !this.voiceEnabled;
     this.generation += 1;
     const myGen = this.generation;
     this.history = [];

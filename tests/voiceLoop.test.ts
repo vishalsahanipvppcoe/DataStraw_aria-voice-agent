@@ -1369,6 +1369,7 @@ test('VoiceConversationController.sendTypedMessage works before Start Call (text
   assert.strictEqual(micLaunchCount, 0);
   assert.strictEqual(ttsSpokenCount, 0);
   assert.strictEqual(controller.exportCallSnapshot().verifiedOrderId, 'ORD-103');
+  assert.strictEqual(controller.exportCallSnapshot().channel, 'typed');
   controller.endSession();
 
   // 2) Typing mid-voice-call cancels active TTS, shares session token, and speaks reply
@@ -1384,6 +1385,7 @@ test('VoiceConversationController.sendTypedMessage works before Start Call (text
   if (holdVoiceEnd) {
     (holdVoiceEnd as () => void)();
   }
+  assert.strictEqual(controller.exportCallSnapshot().channel, 'voice_and_typed');
   controller.endSession();
 });
 
