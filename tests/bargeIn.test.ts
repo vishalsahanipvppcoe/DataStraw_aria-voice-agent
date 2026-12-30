@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   interruption,
   isPostTtsTailEcho,
+  isPureStopCommand,
   normalizeEchoStem,
   tokenizeBargeInWords,
 } from '../src/speech/bargeInFilter.ts';
@@ -247,4 +248,134 @@ test('RecognitionSupervisor ignores stale events from superseded recognition ins
   assert.strictEqual(finals.length, 0);
   assert.strictEqual(supervisor.isRecognitionRunning(), true);
   supervisor.stopAll();
+});
+
+test('Stop-only utterances cancel TTS and return to Listening with no Gemini call, no reply, and untouched pending cancellation', async () => {
+  for (const stopPhrase of ['stop', 'stop stop', 'wait', 'ruko', 'बस', 'रुको', 'रुको बस']) {
+    assert.strictEqual(isPureStopCommand(stopPhrase), true, `Expected "${stopPhrase}" to be pure stop`);
+  }
+  assert.strictEqual(isPureStopCommand('Wait, what is the shipping charge?'), false);
+
+  let latestHandlers: {
+    onStart: () => void;
+    onSpeechEnd: () => void;
+    onFinalTranscript: (transcript: string) => void;
+    onInterimTranscript: (transcript: string) => void;
+    onError: (errorCode: string) => void;
+    onEnd: () => void;
+  } | null = null;
+  let fetchCount = 0;
+  let ttsCancelCount = 0;
+  let ttsSpeakCount = 0;
+  let latestStatus = 'Idle';
+  const postedBodies: Array<{ message: string; sessionToken?: string }> = [];
+
+  const supervisor = new RecognitionSupervisor({
+    restartDelayMs: 5,
+    settleMs: 15,
+    maxWaitMs: 60,
+    createRecognition: (h) => {
+      latestHandlers = h;
+      return {
+        start: () => h.onStart(),
+        stop: () => h.onEnd(),
+        abort: () => undefined,
+      };
+    },
+    onListeningChange: () => undefined,
+    onFinalTranscript: (text, speechEndAt) => {
+      void controller.handleFinalTranscript(text, speechEndAt);
+    },
+    onInterimTranscript: () => undefined,
+    onMicStatus: () => undefined,
+  });
+
+  const controller = new VoiceConversationController({
+    supervisor,
+    resumeDelayMs: 5,
+    getTtsDriverForText: () => ({
+      rate: 1.1,
+      warning: null,
+      driver: {
+        speakChunk: (text, handlers) => {
+          ttsSpeakCount += 1;
+          handlers.onStart();
+          if (text.includes('Hello!')) {
+            handlers.onEnd();
+          }
+        },
+        cancel: () => {
+          ttsCancelCount += 1;
+        },
+      },
+    }),
+    fetchImpl: async (_input, init) => {
+      fetchCount += 1;
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        message: string;
+        sessionToken?: string;
+      };
+      postedBodies.push(body);
+      if (fetchCount === 1) {
+        return Response.json({
+          ok: true,
+          reply: 'Should I cancel ORD-103 for Green Tea Face Wash + Toner? Please confirm yes.',
+          model: 'gemini-3.1-flash-lite',
+          fallbackUsed: false,
+          serverLatencyMs: 30,
+          pendingCancelOrderId: 'ORD-103',
+          sessionToken: 'pending-cancel-token-103',
+        });
+      }
+      return Response.json({
+        ok: true,
+        reply: 'Done. Your order ORD-103 has been cancelled.',
+        model: 'server-rule',
+        fallbackUsed: false,
+        serverLatencyMs: 12,
+        cancelledOrderId: 'ORD-103',
+        sessionToken: 'cancelled-token-103',
+      });
+    },
+    onStatusChange: (status) => {
+      latestStatus = status;
+    },
+    onMessagesChange: () => undefined,
+    onError: () => undefined,
+    onWarning: () => undefined,
+    onLatencyUpdate: () => undefined,
+  });
+
+  controller.startSession();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Turn 1 asks to confirm cancellation (sets pendingCancelOrderId sessionToken and enters Speaking)
+  await controller.handleFinalTranscript('Cancel ORD-103', 100);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(fetchCount, 1);
+  assert.strictEqual(controller.getSessionToken(), 'pending-cancel-token-103');
+  const speaksBeforeStop = ttsSpeakCount;
+
+  // Customer interrupts with repeated stop words -> cancels speech, NO model call, NO reply, token intact
+  latestHandlers!.onInterimTranscript('stop stop');
+  latestHandlers!.onFinalTranscript('stop stop');
+  await new Promise((r) => setTimeout(r, 35));
+
+  assert.strictEqual(ttsCancelCount, 1);
+  assert.strictEqual(fetchCount, 1);
+  assert.strictEqual(ttsSpeakCount, speaksBeforeStop);
+  assert.strictEqual(latestStatus, 'Listening');
+  assert.strictEqual(controller.getSessionToken(), 'pending-cancel-token-103');
+
+  // Calling stop directly during Listening also triggers zero model calls and keeps token intact
+  await controller.handleFinalTranscript('रुको बस', 200);
+  assert.strictEqual(fetchCount, 1);
+  assert.strictEqual(latestStatus, 'Listening');
+  assert.strictEqual(controller.getSessionToken(), 'pending-cancel-token-103');
+
+  // Customer subsequently says "yes" -> original pendingCancelOrderId token is still preserved and passed to /api/chat
+  await controller.handleFinalTranscript('yes', 300);
+  assert.strictEqual(fetchCount, 2);
+  assert.strictEqual(postedBodies[1].sessionToken, 'pending-cancel-token-103');
+  controller.endSession();
 });

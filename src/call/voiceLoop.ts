@@ -2,6 +2,7 @@ import { decideAutoRestart, mapSpeechError, splitIntoSentences } from '../speech
 import {
   interruption,
   isPostTtsTailEcho,
+  isPureStopCommand,
   POST_TTS_ECHO_WINDOW_MS,
 } from '../speech/bargeInFilter.ts';
 import type { HumanHandoffRecord } from '../../shared/orderTools.ts';
@@ -1217,12 +1218,32 @@ export class VoiceConversationController {
   }
 
   async handleFinalTranscript(transcript: string, speechEndAt: number | null) {
-    if (!this.active || this.processingTurn || this.previewing) {
+    const trimmed = transcript.trim();
+    if (!this.active || !trimmed || this.previewing || this.inFlightAbort !== null) {
       return;
     }
 
-    const trimmed = transcript.trim();
-    if (!trimmed) {
+    // Stop-only utterances ("stop", "wait", "ruko", "बस", "रुको", repeats) only cancel
+    // speech and resume Listening cleanly without calling Gemini or altering sessionToken.
+    if (isPureStopCommand(trimmed)) {
+      if (this.activeTts) {
+        this.activeTts.cancel();
+        this.activeTts = null;
+      }
+      this.processingTurn = false;
+      if (this.voiceEnabled) {
+        this.cb.supervisor.setThinking(false);
+        if (this.cb.supervisor.isSpeakingForBargeIn()) {
+          this.cb.supervisor.finishSpeakingNormally('');
+        }
+        this.cb.onStatusChange('Listening');
+      } else {
+        this.cb.onStatusChange('Idle');
+      }
+      return;
+    }
+
+    if (this.processingTurn) {
       return;
     }
 

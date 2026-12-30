@@ -19,6 +19,24 @@ const STOP_WORDS = new Set([
   'बस',
 ]);
 
+const PURE_STOP_WORDS = new Set([
+  'stop',
+  'wait',
+  'ruko',
+  'बस',
+  'रुको',
+]);
+
+/**
+ * Returns true when an utterance is composed strictly of stop words
+ * ("stop", "wait", "ruko", "बस", "रुको", including repeats), so TTS
+ * cancels and Listening resumes without calling Gemini or generating a reply.
+ */
+export function isPureStopCommand(text: string): boolean {
+  const tokens = tokenizeBargeInWords(text);
+  return tokens.length > 0 && tokens.every((w) => PURE_STOP_WORDS.has(w));
+}
+
 const EXPLICIT_TWO_WORD_PHRASES = new Set([
   'please\0stop',
   'wait\0now',
