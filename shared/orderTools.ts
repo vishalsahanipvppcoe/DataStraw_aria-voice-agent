@@ -3,6 +3,7 @@ import {
   isDamageReportEligible,
   isReturnEligible,
   type AuraOrder,
+  type OrderStatus,
 } from './orders.ts';
 import {
   extractCustomerOrderIds,
@@ -63,6 +64,7 @@ export function executeGetOrderDetails(params: {
   rawPhoneLast4: string;
   customerUtterances: readonly string[];
   failedAttempts: number;
+  cancelledOrderIds?: readonly string[];
   nowMs?: number;
 }): GetOrderDetailsResult {
   if (params.failedAttempts >= MAX_FAILED_VERIFICATION_ATTEMPTS) {
@@ -108,7 +110,11 @@ export function executeGetOrderDetails(params: {
   }
 
   const nowMs = params.nowMs ?? Date.now();
-  const order: AuraOrder | null = getServerSeedOrder(parsedOrder.orderId, nowMs);
+  const order: AuraOrder | null = getEffectiveServerOrder(
+    parsedOrder.orderId,
+    params.cancelledOrderIds,
+    nowMs,
+  );
 
   // Uniform response whether order ID doesn't exist OR phone digits don't match
   if (!order || order.phoneLast4 !== parsedPhone.digits) {
@@ -141,4 +147,186 @@ export function executeGetOrderDetails(params: {
     },
     needsReadBack: parsedOrder.needsReadBack || parsedPhone.needsReadBack,
   };
+}
+
+export type CancelOrderResult =
+  | {
+      ok: true;
+      code: 'CANCELLED';
+      orderId: string;
+      reply: string;
+    }
+  | {
+      ok: false;
+      code: 'NEEDS_VERIFICATION' | 'NEEDS_CONFIRMATION' | 'NOT_CANCELLABLE';
+      orderId: string | null;
+      reply: string;
+    };
+
+/**
+ * Resolves an order from server seed data, applying monotonic Cancelled state ONLY to
+ * orders whose authoritative seed status is Processing (never letting client data alter
+ * Out for Delivery / Shipped / Delivered statuses).
+ */
+export function getEffectiveServerOrder(
+  orderId: string,
+  cancelledOrderIds?: readonly string[],
+  nowMs: number = Date.now(),
+): AuraOrder | null {
+  const seedOrder = getServerSeedOrder(orderId, nowMs);
+  if (!seedOrder) {
+    return null;
+  }
+  const cancelledSet = new Set(
+    (cancelledOrderIds ?? []).map((id) => id.trim().toUpperCase()).filter(Boolean),
+  );
+  if (seedOrder.status === 'Processing' && cancelledSet.has(seedOrder.orderId)) {
+    return {
+      ...seedOrder,
+      status: 'Cancelled',
+    };
+  }
+  return seedOrder;
+}
+
+const CONFIRMATION_NEGATION_OR_HEDGE_RE =
+  /\b(?:no|nope|nah|don't|do\s+not|dont|not|never|stop|wait|hold\s+on|maybe|later|keep|stay|mat|nahi|nahin|na|ruko|rehne|chhodo|baad)\b|नहीं|मत|रुको|रहने/i;
+
+const CONFIRMATION_AFFIRMATIVE_RE =
+  /\b(?:yes|yeah|yep|yup|confirm|confirmed|sure|go\s+ahead|do\s+it|proceed|cancel\s+it|please\s+cancel|haan|han|haanji|hanji|bilkul|kar\s+do|kardo|karo)\b|हाँ|हां|जी|कर\s*दो|कन्फर्म/i;
+
+/**
+ * Classifies the customer's turn immediately following a cancellation confirmation question.
+ * Negation always wins over affirmative tokens (e.g. "haan, mat karo" -> "declined").
+ */
+export function classifyConfirmationResponse(utterance: string): 'confirmed' | 'declined' | 'other' {
+  const trimmed = utterance.trim();
+  if (!trimmed) {
+    return 'other';
+  }
+  if (CONFIRMATION_NEGATION_OR_HEDGE_RE.test(trimmed)) {
+    return 'declined';
+  }
+  if (CONFIRMATION_AFFIRMATIVE_RE.test(trimmed)) {
+    return 'confirmed';
+  }
+  return 'other';
+}
+
+export function buildConfirmationQuestion(order: AuraOrder): string {
+  return `Just to confirm, would you like me to cancel order ${order.orderId} for ${order.item}? Please say yes to confirm.`;
+}
+
+export function buildCancelledSuccessReply(order: AuraOrder): string {
+  return `Done. Your order ${order.orderId} for ${order.item} has been cancelled.`;
+}
+
+export function buildCannotCancelReply(order: AuraOrder): string {
+  if (order.status === 'Out for Delivery') {
+    return `I'm sorry, I can't cancel order ${order.orderId} for ${order.item} because it is already Out for Delivery. However, you can refuse the package at your door when it arrives.`;
+  }
+  if (order.status === 'Shipped') {
+    return `I'm sorry, I can't cancel order ${order.orderId} for ${order.item} because it has already Shipped. However, you can refuse the package at your door when it arrives.`;
+  }
+  if (order.status === 'Delivered') {
+    return `I'm sorry, I can't cancel order ${order.orderId} for ${order.item} because it has already been Delivered. If it is unopened within 7 days or arrived damaged within 48 hours, I can help check return options or connect you to a human agent.`;
+  }
+  return `Order ${order.orderId} for ${order.item} is already Cancelled.`;
+}
+
+/**
+ * Enforces cancellation business rules strictly in code:
+ * 1) Order must be verified in the signed session token (and match requestedOrderId if provided).
+ * 2) Order effective status MUST be "Processing".
+ * 3) Order must have an active pending confirmation matching this order AND explicit confirmation on this turn.
+ */
+export function executeCancelOrder(params: {
+  verifiedOrderId: string | null;
+  requestedOrderId?: string | null;
+  pendingCancelOrderId: string | null;
+  confirmedOnThisTurn: boolean;
+  cancelledOrderIds?: readonly string[];
+  nowMs?: number;
+}): CancelOrderResult {
+  const verifiedId = params.verifiedOrderId?.trim().toUpperCase() || null;
+  if (!verifiedId) {
+    return {
+      ok: false,
+      code: 'NEEDS_VERIFICATION',
+      orderId: null,
+      reply:
+        'Before I can cancel an order, I need to verify it first. Please share your order ID and the last 4 digits of your phone number.',
+    };
+  }
+
+  const parsedRequested = params.requestedOrderId?.trim()
+    ? parseOrderId(params.requestedOrderId).orderId
+    : null;
+  if (parsedRequested && parsedRequested !== verifiedId) {
+    return {
+      ok: false,
+      code: 'NEEDS_VERIFICATION',
+      orderId: null,
+      reply: `I can only manage one verified order at a time. To check ${parsedRequested}, please share ${parsedRequested} along with the last 4 digits of its phone number.`,
+    };
+  }
+
+  const order = getEffectiveServerOrder(
+    verifiedId,
+    params.cancelledOrderIds,
+    params.nowMs ?? Date.now(),
+  );
+  if (!order) {
+    return {
+      ok: false,
+      code: 'NEEDS_VERIFICATION',
+      orderId: null,
+      reply:
+        "I couldn't find that order to cancel. Please share your order ID and the last 4 digits of your phone number.",
+    };
+  }
+
+  // Rule lives in code: refuse any non-Processing order immediately.
+  if (order.status !== 'Processing') {
+    return {
+      ok: false,
+      code: 'NOT_CANCELLABLE',
+      orderId: order.orderId,
+      reply: buildCannotCancelReply(order),
+    };
+  }
+
+  const isConfirmedPending =
+    params.pendingCancelOrderId?.trim().toUpperCase() === order.orderId &&
+    params.confirmedOnThisTurn;
+
+  if (!isConfirmedPending) {
+    return {
+      ok: false,
+      code: 'NEEDS_CONFIRMATION',
+      orderId: order.orderId,
+      reply: buildConfirmationQuestion(order),
+    };
+  }
+
+  return {
+    ok: true,
+    code: 'CANCELLED',
+    orderId: order.orderId,
+    reply: buildCancelledSuccessReply(order),
+  };
+}
+
+/**
+ * Ensures Aria never claims an order is "cancelled" unless cancel_order succeeded on this turn
+ * or the verified order is already in Cancelled state.
+ */
+export function containsUnauthorizedCancelledClaim(
+  reply: string,
+  opts: { toolSucceeded: boolean; verifiedOrderStatus: OrderStatus | null },
+): boolean {
+  if (opts.toolSucceeded || opts.verifiedOrderStatus === 'Cancelled') {
+    return false;
+  }
+  return /\bcancell?ed\b|(?:रद्द|कैंसल)\s*(?:कर\s*दिया|हो\s*गया|है)/i.test(reply);
 }

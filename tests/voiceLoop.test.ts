@@ -763,3 +763,81 @@ test('Failed turn saves short friendly error in transcript format, preserves ses
   assert.strictEqual(latestMessages.filter((m) => m.kind === 'error').length, 1);
   controller.endSession();
 });
+
+test('VoiceConversationController persists cancelledOrderId, sends locallyCancelledOrderIds, and Reset discards sessionToken', async () => {
+  const cancelledIdsReceived: string[] = [];
+  let localCancelled: string[] = [];
+  const postedBodies: Array<Record<string, unknown>> = [];
+
+  const supervisor = new RecognitionSupervisor({
+    createRecognition: (h) => ({
+      start: () => h.onStart(),
+      stop: () => h.onEnd(),
+      abort: () => undefined,
+    }),
+    onListeningChange: () => undefined,
+    onFinalTranscript: () => undefined,
+    onInterimTranscript: () => undefined,
+    onMicStatus: () => undefined,
+  });
+
+  const controller = new VoiceConversationController({
+    supervisor,
+    resumeDelayMs: 5,
+    getTtsDriverForText: () => ({
+      rate: 1.0,
+      warning: null,
+      driver: {
+        speakChunk: (_text, handlers) => {
+          handlers.onStart();
+          handlers.onEnd();
+        },
+        cancel: () => undefined,
+      },
+    }),
+    getLocallyCancelledOrderIds: () => localCancelled,
+    onOrderCancelled: (orderId) => {
+      cancelledIdsReceived.push(orderId);
+      localCancelled = [...new Set([...localCancelled, orderId])];
+    },
+    fetchImpl: async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      postedBodies.push(body);
+      return Response.json({
+        ok: true,
+        reply: 'Done. Your order ORD-103 for Green Tea Face Wash + Toner has been cancelled.',
+        model: 'server-rule',
+        fallbackUsed: false,
+        serverLatencyMs: 5,
+        modelCalls: 0,
+        toolsUsed: ['cancel_order'],
+        verifiedOrderId: 'ORD-103',
+        cancelledOrderId: 'ORD-103',
+        sessionToken: 'signed-after-cancel',
+      });
+    },
+    onStatusChange: () => undefined,
+    onMessagesChange: () => undefined,
+    onError: () => undefined,
+    onWarning: () => undefined,
+    onLatencyUpdate: () => undefined,
+  });
+
+  controller.startSession();
+  await new Promise((r) => setTimeout(r, 15));
+
+  await controller.handleFinalTranscript('Yes, cancel it', 100);
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.deepStrictEqual(cancelledIdsReceived, ['ORD-103']);
+  assert.strictEqual(controller.getSessionToken(), 'signed-after-cancel');
+
+  // Subsequent turn includes locallyCancelledOrderIds
+  await controller.handleFinalTranscript('Check ORD-103 again', 200);
+  assert.deepStrictEqual(postedBodies[1].locallyCancelledOrderIds, ['ORD-103']);
+
+  // Reset demo data action clears sessionToken immediately
+  controller.clearSessionToken();
+  assert.strictEqual(controller.getSessionToken(), null);
+  controller.endSession();
+});

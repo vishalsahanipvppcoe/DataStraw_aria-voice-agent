@@ -27,6 +27,8 @@ export interface ChatApiSuccess {
   modelCalls?: number;
   toolsUsed?: string[];
   verifiedOrderId?: string | null;
+  cancelledOrderId?: string | null;
+  pendingCancelOrderId?: string | null;
   sessionToken?: string | null;
 }
 
@@ -56,6 +58,7 @@ export async function requestChatReply(params: {
   history: readonly ChatTurnPayload[];
   callSessionId?: string;
   sessionToken?: string | null;
+  locallyCancelledOrderIds?: readonly string[];
   signal?: AbortSignal;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
@@ -90,6 +93,9 @@ export async function requestChatReply(params: {
         history: capConversationHistory(params.history, MAX_CLIENT_HISTORY_TURNS),
         ...(params.callSessionId ? { callSessionId: params.callSessionId } : {}),
         ...(params.sessionToken ? { sessionToken: params.sessionToken } : {}),
+        ...(params.locallyCancelledOrderIds && params.locallyCancelledOrderIds.length > 0
+          ? { locallyCancelledOrderIds: params.locallyCancelledOrderIds }
+          : {}),
       }),
       signal: timeoutController.signal,
     });
@@ -117,6 +123,10 @@ export async function requestChatReply(params: {
           : [],
         verifiedOrderId:
           typeof data.verifiedOrderId === 'string' ? data.verifiedOrderId : null,
+        cancelledOrderId:
+          typeof data.cancelledOrderId === 'string' ? data.cancelledOrderId : null,
+        pendingCancelOrderId:
+          typeof data.pendingCancelOrderId === 'string' ? data.pendingCancelOrderId : null,
         sessionToken: typeof data.sessionToken === 'string' ? data.sessionToken : null,
       };
     }
@@ -664,6 +674,8 @@ export interface VoiceConversationCallbacks {
     verifiedOrderId: string | null;
     toolsUsed: string[];
   }) => void;
+  getLocallyCancelledOrderIds?: () => string[];
+  onOrderCancelled?: (orderId: string) => void;
 }
 
 /**
@@ -696,6 +708,16 @@ export class VoiceConversationController {
 
   getSessionToken(): string | null {
     return this.sessionToken;
+  }
+
+  /**
+   * Discards the current session token and verified-order metadata (e.g. on Reset demo data).
+   */
+  clearSessionToken() {
+    this.sessionToken = null;
+    this.verifiedOrderId = null;
+    this.toolsUsedInCall = [];
+    this.cb.onSessionMetaChange?.({ verifiedOrderId: null, toolsUsed: [] });
   }
 
   startSession() {
@@ -757,6 +779,7 @@ export class VoiceConversationController {
         history: recentHistory,
         callSessionId: this.callSessionId,
         sessionToken: this.sessionToken,
+        locallyCancelledOrderIds: this.cb.getLocallyCancelledOrderIds?.() ?? [],
         signal: abortController.signal,
         timeoutMs: this.cb.chatTimeoutMs,
         fetchImpl: this.cb.fetchImpl,
@@ -798,6 +821,9 @@ export class VoiceConversationController {
     if (outcome.toolsUsed && outcome.toolsUsed.length > 0) {
       const mergedTools = new Set([...this.toolsUsedInCall, ...outcome.toolsUsed]);
       this.toolsUsedInCall = [...mergedTools];
+    }
+    if (outcome.cancelledOrderId) {
+      this.cb.onOrderCancelled?.(outcome.cancelledOrderId);
     }
     this.cb.onSessionMetaChange?.({
       verifiedOrderId: this.verifiedOrderId,

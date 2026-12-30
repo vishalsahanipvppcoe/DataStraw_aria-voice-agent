@@ -1,9 +1,16 @@
 import {
-  getServerSeedOrder,
   isDamageReportEligible,
   isReturnEligible,
 } from '../../shared/orders.ts';
-import { executeGetOrderDetails } from '../../shared/orderTools.ts';
+import {
+  buildCannotCancelReply,
+  buildConfirmationQuestion,
+  classifyConfirmationResponse,
+  containsUnauthorizedCancelledClaim,
+  executeCancelOrder,
+  executeGetOrderDetails,
+  getEffectiveServerOrder,
+} from '../../shared/orderTools.ts';
 import {
   signSessionToken,
   verifySessionToken,
@@ -20,6 +27,8 @@ export const PRIMARY_TIMEOUT_MS = 3000;
 export const BACKUP_TIMEOUT_MS = 5000;
 export const SERVER_CHAT_BUDGET_MS = 8500;
 
+export const MAX_LOCAL_CANCELLED_IDS = 20;
+
 export interface ChatTurn {
   role: 'user' | 'model';
   text: string;
@@ -30,6 +39,7 @@ export interface ValidatedChatRequest {
   history: ChatTurn[];
   callSessionId: string;
   sessionToken: string | null;
+  locallyCancelledOrderIds: string[];
   preferredModel: string;
   disableFallback: boolean;
 }
@@ -44,6 +54,8 @@ export interface ChatSuccessBody {
   toolLatencyMs: number;
   toolsUsed: string[];
   verifiedOrderId: string | null;
+  cancelledOrderId?: string | null;
+  pendingCancelOrderId?: string | null;
   sessionToken: string;
 }
 
@@ -69,7 +81,7 @@ export interface HandleChatOptions {
   wallClockMs?: () => number;
 }
 
-const GET_ORDER_DETAILS_TOOL = {
+const ORDER_TOOLS = {
   functionDeclarations: [
     {
       name: 'get_order_details',
@@ -90,11 +102,32 @@ const GET_ORDER_DETAILS_TOOL = {
         required: ['order_id', 'phone_last4'],
       },
     },
+    {
+      name: 'cancel_order',
+      description:
+        'Start cancellation or check cancellability for a verified order. Always call this tool when a verified customer asks to cancel any order, even if its status is Shipped or Out for Delivery.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          order_id: {
+            type: 'STRING',
+            description: 'The order ID the customer wants to cancel, e.g. ORD-103.',
+          },
+        },
+        required: ['order_id'],
+      },
+    },
   ],
 };
 
-function buildSystemPrompt(verifiedOrderId: string | null, nowMs: number): string {
-  const verifiedOrder = verifiedOrderId ? getServerSeedOrder(verifiedOrderId, nowMs) : null;
+function buildSystemPrompt(
+  verifiedOrderId: string | null,
+  cancelledOrderIds: readonly string[],
+  nowMs: number,
+): string {
+  const verifiedOrder = verifiedOrderId
+    ? getEffectiveServerOrder(verifiedOrderId, cancelledOrderIds, nowMs)
+    : null;
   const verifiedContext = verifiedOrder
     ? `\nVERIFIED ORDER FOR THIS CALL ONLY (customer already verified ID & phone digits):\n` +
       `- Order ID: ${verifiedOrder.orderId}\n` +
@@ -110,12 +143,15 @@ function buildSystemPrompt(verifiedOrderId: string | null, nowMs: number): strin
 Keep replies natural for voice: 1 to 3 short sentences, plain conversational text without markdown, bullet points, or emojis.
 Reply in the same language the customer uses (English, Hindi, or Hinglish).
 
-ORDER LOOKUP RULES:
-- You have ONLY the get_order_details tool. Cancellation and human-transfer tools are not connected yet; if asked to cancel or transfer, explain that those tools are not enabled yet.
+ORDER & CANCELLATION RULES:
+- You have ONLY get_order_details and cancel_order tools right now. Human-transfer is not connected yet.
 - NEVER invent, guess, or assume any order ID, phone digits, order status, tracking number, or delivery date.
-- Before calling get_order_details, you MUST wait until the customer has given BOTH their order ID and the last 4 digits of their phone number. If either is missing, ask politely for the missing detail without guessing it.
+- Before calling get_order_details, wait until the customer has given BOTH their order ID and the last 4 digits of their phone number. If either is missing, ask politely for the missing detail without guessing it.
 - If get_order_details succeeds with needsReadBack=true, briefly read back the order ID (e.g. ORD-103) while answering so the customer can confirm you heard it right.
-- If get_order_details returns verified=false, repeat the tool's message politely asking the customer to double-check both their order ID and phone digits—never reveal whether an order ID exists.${verifiedContext}`;
+- If get_order_details returns verified=false, repeat the tool's message politely asking the customer to double-check both their order ID and phone digits—never reveal whether an order ID exists.
+- Whenever a verified customer asks to cancel ANY order, call cancel_order (never claim an order has been cancelled without cancel_order succeeding).
+- Only Processing orders can be cancelled. For Shipped or Out for Delivery orders (e.g. ORD-101, ORD-105), clearly explain that you can't cancel it and that the customer can refuse the package at the door when it arrives.
+- Never say an order is "cancelled" unless cancel_order actually succeeded or the order status above is already Cancelled.${verifiedContext}`;
 }
 
 export function validateChatRequest(
@@ -195,6 +231,18 @@ export function validateChatRequest(
       ? body.sessionToken.trim()
       : null;
 
+  const locallyCancelledOrderIds: string[] = [];
+  if (body.locallyCancelledOrderIds !== undefined) {
+    if (!Array.isArray(body.locallyCancelledOrderIds)) {
+      return { ok: false, error: 'locallyCancelledOrderIds must be an array.' };
+    }
+    for (const rawId of body.locallyCancelledOrderIds.slice(0, MAX_LOCAL_CANCELLED_IDS)) {
+      if (typeof rawId === 'string' && /^ORD-\d{3}$/i.test(rawId.trim())) {
+        locallyCancelledOrderIds.push(rawId.trim().toUpperCase());
+      }
+    }
+  }
+
   let preferredModel = PRIMARY_MODEL;
   if (body.preferredModel !== undefined) {
     if (typeof body.preferredModel !== 'string' || !ALLOWED_MODELS.has(body.preferredModel)) {
@@ -215,6 +263,7 @@ export function validateChatRequest(
       history,
       callSessionId,
       sessionToken,
+      locallyCancelledOrderIds: [...new Set(locallyCancelledOrderIds)],
       preferredModel,
       disableFallback,
     },
@@ -281,7 +330,7 @@ async function callGeminiOnce(params: {
           parts: [{ text: params.systemPrompt }],
         },
         contents: params.contents,
-        tools: [GET_ORDER_DETAILS_TOOL],
+        tools: [ORDER_TOOLS],
         generationConfig: {
           temperature: 0.3,
           maxOutputTokens: 220,
@@ -479,12 +528,171 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
     callSessionId: validation.value.callSessionId,
     verifiedOrderId: null,
     failedAttempts: 0,
+    pendingCancelOrderId: null,
+    cancelledOrderIds: [],
     exp: wallNowMs,
   };
 
+  const mergedCancelledIds = (): string[] => [
+    ...new Set([...sessionState.cancelledOrderIds, ...validation.value.locallyCancelledOrderIds]),
+  ];
+
+  const buildSuccessResult = (params: {
+    reply: string;
+    model: string;
+    fallbackUsed: boolean;
+    modelCalls: number;
+    toolLatencyMs: number;
+    toolsUsed: string[];
+    cancelledOrderId?: string | null;
+  }): HandleChatResult => {
+    const nextToken = signSessionToken(
+      {
+        callSessionId: sessionState.callSessionId,
+        verifiedOrderId: sessionState.verifiedOrderId,
+        failedAttempts: sessionState.failedAttempts,
+        pendingCancelOrderId: sessionState.pendingCancelOrderId,
+        cancelledOrderIds: sessionState.cancelledOrderIds,
+      },
+      apiKey,
+      wallNowMs,
+    );
+    return {
+      httpStatus: 200,
+      body: {
+        ok: true,
+        reply: params.reply,
+        model: params.model,
+        fallbackUsed: params.fallbackUsed,
+        serverLatencyMs: Math.max(0, Math.round(nowFn() - startPerfMs)),
+        modelCalls: params.modelCalls,
+        toolLatencyMs: params.toolLatencyMs,
+        toolsUsed: params.toolsUsed,
+        verifiedOrderId: sessionState.verifiedOrderId,
+        cancelledOrderId: params.cancelledOrderId ?? null,
+        pendingCancelOrderId: sessionState.pendingCancelOrderId,
+        sessionToken: nextToken,
+      },
+    };
+  };
+
+  const handleCancelOrderStep = (params: {
+    requestedOrderId: string;
+    confirmedOnThisTurn: boolean;
+    pendingOrderIdForCheck: string | null;
+    priorTools: string[];
+    modelCalls: number;
+    model: string;
+    fallbackUsed: boolean;
+    toolStartMs: number;
+  }): HandleChatResult => {
+    const toolsUsed = [...new Set([...params.priorTools, 'cancel_order'])];
+    const cancelRes = executeCancelOrder({
+      verifiedOrderId: sessionState.verifiedOrderId,
+      requestedOrderId: params.requestedOrderId,
+      pendingCancelOrderId: params.pendingOrderIdForCheck,
+      confirmedOnThisTurn: params.confirmedOnThisTurn,
+      cancelledOrderIds: mergedCancelledIds(),
+      nowMs: wallNowMs,
+    });
+    const toolLatencyMs = Math.max(0, Math.round(nowFn() - params.toolStartMs));
+
+    if (cancelRes.ok) {
+      sessionState.pendingCancelOrderId = null;
+      sessionState.cancelledOrderIds = [
+        ...new Set([...sessionState.cancelledOrderIds, cancelRes.orderId]),
+      ];
+      return buildSuccessResult({
+        reply: cancelRes.reply,
+        model: params.model,
+        fallbackUsed: params.fallbackUsed,
+        modelCalls: params.modelCalls,
+        toolLatencyMs,
+        toolsUsed,
+        cancelledOrderId: cancelRes.orderId,
+      });
+    }
+
+    sessionState.pendingCancelOrderId =
+      cancelRes.code === 'NEEDS_CONFIRMATION' ? cancelRes.orderId : null;
+
+    return buildSuccessResult({
+      reply: cancelRes.reply,
+      model: params.model,
+      fallbackUsed: params.fallbackUsed,
+      modelCalls: params.modelCalls,
+      toolLatencyMs,
+      toolsUsed,
+    });
+  };
+
+  const sanitizeModelTextReply = (rawReply: string): string => {
+    const verifiedOrder = sessionState.verifiedOrderId
+      ? getEffectiveServerOrder(sessionState.verifiedOrderId, mergedCancelledIds(), wallNowMs)
+      : null;
+
+    if (
+      !containsUnauthorizedCancelledClaim(rawReply, {
+        toolSucceeded: false,
+        verifiedOrderStatus: verifiedOrder?.status ?? null,
+      })
+    ) {
+      return rawReply;
+    }
+
+    if (verifiedOrder) {
+      if (verifiedOrder.status === 'Processing') {
+        sessionState.pendingCancelOrderId = verifiedOrder.orderId;
+        return buildConfirmationQuestion(verifiedOrder);
+      }
+      return buildCannotCancelReply(verifiedOrder);
+    }
+
+    return "I haven't changed any order yet. Please share your order ID and the last 4 digits of your phone number so I can verify it first.";
+  };
+
+  // Pending confirmation check runs FIRST: "Yes" ONLY counts on this very next turn.
+  // Anything else clears pendingCancelOrderId immediately.
+  if (sessionState.pendingCancelOrderId) {
+    const pendingOrderId = sessionState.pendingCancelOrderId;
+    sessionState.pendingCancelOrderId = null;
+    const confirmation = classifyConfirmationResponse(validation.value.message);
+
+    if (confirmation === 'confirmed') {
+      return handleCancelOrderStep({
+        requestedOrderId: pendingOrderId,
+        confirmedOnThisTurn: true,
+        pendingOrderIdForCheck: pendingOrderId,
+        priorTools: [],
+        modelCalls: 0,
+        model: 'server-rule',
+        fallbackUsed: false,
+        toolStartMs: nowFn(),
+      });
+    }
+
+    if (confirmation === 'declined') {
+      const pendingOrder = getEffectiveServerOrder(pendingOrderId, mergedCancelledIds(), wallNowMs);
+      const itemText = pendingOrder ? ` (${pendingOrder.item})` : '';
+      return buildSuccessResult({
+        reply: `Okay, I will keep order ${pendingOrderId}${itemText} active without making any changes. How else can I help you today?`,
+        model: 'server-rule',
+        fallbackUsed: false,
+        modelCalls: 0,
+        toolLatencyMs: 0,
+        toolsUsed: [],
+      });
+    }
+    // Otherwise ('other'), pendingCancelOrderId is cleared and normal turn proceeds.
+  }
+
   const primaryModel = validation.value.preferredModel;
   const backupModel = primaryModel === PRIMARY_MODEL ? BACKUP_MODEL : PRIMARY_MODEL;
-  const systemPrompt = buildSystemPrompt(sessionState.verifiedOrderId, wallNowMs);
+  const systemPrompt = buildSystemPrompt(
+    sessionState.verifiedOrderId,
+    mergedCancelledIds(),
+    wallNowMs,
+  );
 
   const baseContents: GeminiContent[] = [
     ...validation.value.history.map((turn) => ({
@@ -535,36 +743,39 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
   }
 
   if (firstTurn.result.kind === 'text') {
-    const nextToken = signSessionToken(
-      {
-        callSessionId: sessionState.callSessionId,
-        verifiedOrderId: sessionState.verifiedOrderId,
-        failedAttempts: sessionState.failedAttempts,
-      },
-      apiKey,
-      wallNowMs,
-    );
-    return {
-      httpStatus: 200,
-      body: {
-        ok: true,
-        reply: firstTurn.result.reply,
-        model: firstTurn.model,
-        fallbackUsed: firstTurn.fallbackUsed,
-        serverLatencyMs: Math.max(0, Math.round(nowFn() - startPerfMs)),
-        modelCalls: 1,
-        toolLatencyMs: 0,
-        toolsUsed: [],
-        verifiedOrderId: sessionState.verifiedOrderId,
-        sessionToken: nextToken,
-      },
-    };
+    const safeReply = sanitizeModelTextReply(firstTurn.result.reply);
+    return buildSuccessResult({
+      reply: safeReply,
+      model: firstTurn.model,
+      fallbackUsed: firstTurn.fallbackUsed,
+      modelCalls: 1,
+      toolLatencyMs: 0,
+      toolsUsed: [],
+    });
   }
 
-  // Handle get_order_details tool call on the server
+  // Handle tool calls strictly on the server
   const toolsUsed: string[] = [];
   const toolStartMs = nowFn();
   let toolResponsePayload: Record<string, unknown>;
+
+  if (firstTurn.result.callName === 'cancel_order') {
+    const rawOrderId =
+      typeof firstTurn.result.callArgs.order_id === 'string'
+        ? firstTurn.result.callArgs.order_id
+        : '';
+    // After cancel_order, return fixed confirmation or refusal directly without a 2nd model call
+    return handleCancelOrderStep({
+      requestedOrderId: rawOrderId,
+      confirmedOnThisTurn: false,
+      pendingOrderIdForCheck: null,
+      priorTools: [],
+      modelCalls: 1,
+      model: firstTurn.model,
+      fallbackUsed: firstTurn.fallbackUsed,
+      toolStartMs,
+    });
+  }
 
   if (firstTurn.result.callName === 'get_order_details') {
     toolsUsed.push('get_order_details');
@@ -587,10 +798,14 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
       rawPhoneLast4,
       customerUtterances,
       failedAttempts: sessionState.failedAttempts,
+      cancelledOrderIds: mergedCancelledIds(),
       nowMs: wallNowMs,
     });
 
     if (lookupResult.ok) {
+      if (sessionState.verifiedOrderId !== lookupResult.order.orderId) {
+        sessionState.pendingCancelOrderId = null;
+      }
       // Strictly one verified order at a time: replaces any prior verifiedOrderId
       sessionState.verifiedOrderId = lookupResult.order.orderId;
       sessionState.failedAttempts = 0;
@@ -641,7 +856,7 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
     backupModel: firstTurn.model === PRIMARY_MODEL ? BACKUP_MODEL : PRIMARY_MODEL,
     disableFallback: validation.value.disableFallback,
     apiKey,
-    systemPrompt: buildSystemPrompt(sessionState.verifiedOrderId, wallNowMs),
+    systemPrompt: buildSystemPrompt(sessionState.verifiedOrderId, mergedCancelledIds(), wallNowMs),
     contents: secondContents,
     primaryTimeoutMs,
     backupTimeoutMs,
@@ -650,12 +865,12 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
     nowMs: nowFn,
   });
 
-  if (!secondTurn.ok || secondTurn.result.kind !== 'text') {
-    const is429 = !secondTurn.ok && secondTurn.status === 429;
+  if (!secondTurn.ok) {
+    const is429 = secondTurn.status === 429;
     const httpStatus = is429 ? 429 : 503;
     console.warn('[api/chat] request failed', {
       httpStatus,
-      upstreamStatus: !secondTurn.ok ? secondTurn.status : 502,
+      upstreamStatus: secondTurn.status,
       serverLatencyMs: Math.max(0, Math.round(nowFn() - startPerfMs)),
       stage: 'second_turn',
     });
@@ -670,29 +885,50 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
     };
   }
 
-  const nextToken = signSessionToken(
-    {
-      callSessionId: sessionState.callSessionId,
-      verifiedOrderId: sessionState.verifiedOrderId,
-      failedAttempts: sessionState.failedAttempts,
-    },
-    apiKey,
-    wallNowMs,
-  );
-
-  return {
-    httpStatus: 200,
-    body: {
-      ok: true,
-      reply: secondTurn.result.reply,
+  if (
+    secondTurn.result.kind === 'functionCall' &&
+    secondTurn.result.callName === 'cancel_order'
+  ) {
+    const rawOrderId =
+      typeof secondTurn.result.callArgs.order_id === 'string'
+        ? secondTurn.result.callArgs.order_id
+        : '';
+    return handleCancelOrderStep({
+      requestedOrderId: rawOrderId,
+      confirmedOnThisTurn: false,
+      pendingOrderIdForCheck: null,
+      priorTools: toolsUsed,
+      modelCalls: 2,
       model: secondTurn.model,
       fallbackUsed: firstTurn.fallbackUsed || secondTurn.fallbackUsed,
+      toolStartMs: nowFn(),
+    });
+  }
+
+  if (secondTurn.result.kind !== 'text') {
+    console.warn('[api/chat] request failed', {
+      httpStatus: 503,
+      upstreamStatus: 502,
       serverLatencyMs: Math.max(0, Math.round(nowFn() - startPerfMs)),
-      modelCalls: 2,
-      toolLatencyMs,
-      toolsUsed,
-      verifiedOrderId: sessionState.verifiedOrderId,
-      sessionToken: nextToken,
-    },
-  };
+      stage: 'second_turn',
+    });
+    return {
+      httpStatus: 503,
+      body: {
+        ok: false,
+        error: "Aria couldn't reach the AI service just now. Please try speaking again.",
+      },
+    };
+  }
+
+  const safeSecondReply = sanitizeModelTextReply(secondTurn.result.reply);
+
+  return buildSuccessResult({
+    reply: safeSecondReply,
+    model: secondTurn.model,
+    fallbackUsed: firstTurn.fallbackUsed || secondTurn.fallbackUsed,
+    modelCalls: 2,
+    toolLatencyMs,
+    toolsUsed,
+  });
 }

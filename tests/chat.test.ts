@@ -53,6 +53,8 @@ test('Session token uses derived key, expires cleanly, and rejects tampering or 
     callSessionId: 'call-1',
     verifiedOrderId: 'ORD-103',
     failedAttempts: 1,
+    pendingCancelOrderId: null,
+    cancelledOrderIds: [],
     exp: now + 60_000,
   });
 
@@ -329,5 +331,247 @@ test('Failed secondTurn after mismatch does not advance failedAttempts and serve
     assert.ok(!serializedLogs.includes('Secret customer phrase'));
   } finally {
     console.warn = originalWarn;
+  }
+});
+
+test('cancel_order returns confirmation and cancellation without depending on a second model call', async () => {
+  let geminiCalls = 0;
+  const mockFetch: typeof fetch = async () => {
+    geminiCalls += 1;
+    if (geminiCalls === 1) {
+      return Response.json({
+        candidates: [
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    name: 'cancel_order',
+                    args: { order_id: 'ORD-103' },
+                  },
+                  thoughtSignature: 'sig-cancel-1',
+                },
+              ],
+            },
+          },
+        ],
+      });
+    }
+    // Any second model call would fail loudly if chatHandler tried to call Gemini again
+    return new Response('should not make second call', { status: 500 });
+  };
+
+  const verifiedToken = signSessionToken(
+    {
+      callSessionId: 'call-cancel-flow',
+      verifiedOrderId: 'ORD-103',
+      failedAttempts: 0,
+    },
+    'test-key',
+    Date.now(),
+  );
+
+  // Turn A: cancel_order asks confirmation naming order & item using only 1 model call (zero dependency on 2nd model call)
+  const askRes = await handleChatRequest({
+    rawBody: {
+      message: 'Please cancel my order ORD-103',
+      history: [],
+      callSessionId: 'call-cancel-flow',
+      sessionToken: verifiedToken,
+    },
+    apiKey: 'test-key',
+    fetchImpl: mockFetch,
+  });
+
+  assert.strictEqual(geminiCalls, 1);
+  assert.strictEqual(askRes.httpStatus, 200);
+  assert.strictEqual(askRes.body.ok, true);
+  if (!askRes.body.ok) {
+    return;
+  }
+  assert.strictEqual(askRes.body.pendingCancelOrderId, 'ORD-103');
+  assert.strictEqual(askRes.body.cancelledOrderId, null);
+  assert.match(askRes.body.reply, /ORD-103/);
+  assert.match(askRes.body.reply, /Green Tea Face Wash \+ Toner/);
+  assert.ok(!/\bcancelled\b/i.test(askRes.body.reply));
+
+  // Turn B: Customer says "yes, cancel it" -> succeeds with 0 model calls (immune to 2nd model call failure)
+  const confirmRes = await handleChatRequest({
+    rawBody: {
+      message: 'Yes, cancel it',
+      history: [],
+      callSessionId: 'call-cancel-flow',
+      sessionToken: askRes.body.sessionToken,
+    },
+    apiKey: 'test-key',
+    fetchImpl: async () => new Response('gemini down', { status: 503 }),
+  });
+
+  assert.strictEqual(confirmRes.httpStatus, 200);
+  assert.strictEqual(confirmRes.body.ok, true);
+  if (!confirmRes.body.ok) {
+    return;
+  }
+  assert.strictEqual(confirmRes.body.modelCalls, 0);
+  assert.strictEqual(confirmRes.body.cancelledOrderId, 'ORD-103');
+  assert.strictEqual(confirmRes.body.pendingCancelOrderId, null);
+  assert.match(confirmRes.body.reply, /ORD-103/);
+  assert.match(confirmRes.body.reply, /cancelled/i);
+
+  // Turn C: Double "yes" immediately after cannot cancel a second time
+  const doubleYesRes = await handleChatRequest({
+    rawBody: {
+      message: 'Yes',
+      history: [],
+      callSessionId: 'call-cancel-flow',
+      sessionToken: confirmRes.body.sessionToken,
+      locallyCancelledOrderIds: ['ORD-103'],
+    },
+    apiKey: 'test-key',
+    fetchImpl: async () =>
+      Response.json({
+        candidates: [{ content: { parts: [{ text: 'Is there anything else I can help with?' }] } }],
+      }),
+  });
+  assert.strictEqual(doubleYesRes.httpStatus, 200);
+  if (doubleYesRes.body.ok) {
+    assert.strictEqual(doubleYesRes.body.cancelledOrderId, null);
+  }
+});
+
+test('"Yes" only counts on the very next turn, "haan, mat karo" cancels nothing, and replayed token is bounded by locallyCancelledOrderIds', async () => {
+  const askToken = signSessionToken(
+    {
+      callSessionId: 'call-negation',
+      verifiedOrderId: 'ORD-103',
+      failedAttempts: 0,
+      pendingCancelOrderId: 'ORD-103',
+      cancelledOrderIds: [],
+    },
+    'test-key',
+    Date.now(),
+  );
+
+  // Negation wins: "haan, mat karo" clears pendingCancelOrderId and cancels nothing
+  const negated = await handleChatRequest({
+    rawBody: {
+      message: 'haan, mat karo',
+      history: [],
+      callSessionId: 'call-negation',
+      sessionToken: askToken,
+    },
+    apiKey: 'test-key',
+  });
+  assert.strictEqual(negated.httpStatus, 200);
+  if (!negated.body.ok) {
+    return;
+  }
+  assert.strictEqual(negated.body.cancelledOrderId, null);
+  assert.strictEqual(negated.body.pendingCancelOrderId, null);
+
+  // Subsequent "yes" after negation must NOT cancel anything
+  let calledModelAfterNegation = false;
+  const lateYes = await handleChatRequest({
+    rawBody: {
+      message: 'yes',
+      history: [],
+      callSessionId: 'call-negation',
+      sessionToken: negated.body.sessionToken,
+    },
+    apiKey: 'test-key',
+    fetchImpl: async () => {
+      calledModelAfterNegation = true;
+      return Response.json({
+        candidates: [{ content: { parts: [{ text: 'How can I help with ORD-103?' }] } }],
+      });
+    },
+  });
+  assert.strictEqual(calledModelAfterNegation, true);
+  if (lateYes.body.ok) {
+    assert.strictEqual(lateYes.body.cancelledOrderId, null);
+  }
+
+  // Replaying an unexpired token from ANOTHER call is rejected cleanly
+  const crossCallReplay = verifySessionToken(askToken, 'different-call', 'test-key');
+  assert.strictEqual(crossCallReplay, null);
+
+  // Replaying same-call askToken AFTER cancellation WITH locallyCancelledOrderIds refuses duplicate cancel
+  const replayedWithLocal = await handleChatRequest({
+    rawBody: {
+      message: 'yes',
+      history: [],
+      callSessionId: 'call-negation',
+      sessionToken: askToken,
+      locallyCancelledOrderIds: ['ORD-103'],
+    },
+    apiKey: 'test-key',
+  });
+  if (replayedWithLocal.body.ok) {
+    assert.strictEqual(replayedWithLocal.body.cancelledOrderId, null);
+    assert.match(replayedWithLocal.body.reply, /already Cancelled/i);
+  }
+});
+
+test('Aria cannot say "cancelled" without cancel_order succeeding, and ORD-101 refuses with at-door option', async () => {
+  const ord103Verified = signSessionToken(
+    { callSessionId: 'call-guard', verifiedOrderId: 'ORD-103', failedAttempts: 0 },
+    'test-key',
+    Date.now(),
+  );
+
+  // Model tries to hallucinate "cancelled" in plain text without calling tool
+  const guarded = await handleChatRequest({
+    rawBody: {
+      message: 'Cancel ORD-103 right now',
+      history: [],
+      callSessionId: 'call-guard',
+      sessionToken: ord103Verified,
+    },
+    apiKey: 'test-key',
+    fetchImpl: async () =>
+      Response.json({
+        candidates: [{ content: { parts: [{ text: 'Sure, your order ORD-103 has been cancelled!' }] } }],
+      }),
+  });
+  assert.strictEqual(guarded.httpStatus, 200);
+  if (guarded.body.ok) {
+    assert.strictEqual(guarded.body.cancelledOrderId, null);
+    assert.strictEqual(guarded.body.pendingCancelOrderId, 'ORD-103');
+    assert.ok(!/\bcancelled\b/i.test(guarded.body.reply));
+    assert.match(guarded.body.reply, /ORD-103/);
+  }
+
+  // ORD-101 Out for Delivery refusal returns can't cancel + refuse at door
+  const ord101Verified = signSessionToken(
+    { callSessionId: 'call-101', verifiedOrderId: 'ORD-101', failedAttempts: 0 },
+    'test-key',
+    Date.now(),
+  );
+  const ord101Cancel = await handleChatRequest({
+    rawBody: {
+      message: 'Cancel ORD-101',
+      history: [],
+      callSessionId: 'call-101',
+      sessionToken: ord101Verified,
+    },
+    apiKey: 'test-key',
+    fetchImpl: async () =>
+      Response.json({
+        candidates: [
+          {
+            content: {
+              role: 'model',
+              parts: [{ functionCall: { name: 'cancel_order', args: { order_id: 'ORD-101' } } }],
+            },
+          },
+        ],
+      }),
+  });
+  assert.strictEqual(ord101Cancel.httpStatus, 200);
+  if (ord101Cancel.body.ok) {
+    assert.strictEqual(ord101Cancel.body.cancelledOrderId, null);
+    assert.match(ord101Cancel.body.reply, /can't cancel/i);
+    assert.match(ord101Cancel.body.reply, /refuse .*at your door/i);
   }
 });

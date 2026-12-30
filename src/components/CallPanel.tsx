@@ -19,6 +19,25 @@ import {
   getApprovedFemaleVoices,
   selectFemaleVoiceForText,
 } from '../speech/voiceSelector.ts';
+import {
+  loadDemoOrders,
+  resetDemoOrders,
+  saveDemoOrderStatus,
+} from '../orders/orderStore.ts';
+import type { AuraOrder } from '../../shared/orders.ts';
+
+function getOrderStatusBadgeClass(status: AuraOrder['status']): string {
+  switch (status) {
+    case 'Processing':
+      return 'badge warn';
+    case 'Cancelled':
+      return 'badge fail';
+    case 'Delivered':
+      return 'badge ok';
+    default:
+      return 'badge';
+  }
+}
 
 export function CallPanel() {
   const [coordinator] = useState(() => new CallStartCoordinator());
@@ -70,6 +89,7 @@ export function CallPanel() {
     verifiedOrderId: string | null;
     toolsUsed: string[];
   }>({ verifiedOrderId: null, toolsUsed: [] });
+  const [orderState, setOrderState] = useState(() => loadDemoOrders());
 
   const controllerRef = useRef<VoiceConversationController | null>(null);
 
@@ -223,6 +243,12 @@ export function CallPanel() {
       onSessionMetaChange: (meta) => {
         setSessionMeta(meta);
       },
+      getLocallyCancelledOrderIds: () =>
+        loadDemoOrders().orders.filter((o) => o.status === 'Cancelled').map((o) => o.orderId),
+      onOrderCancelled: (orderId) => {
+        const saved = saveDemoOrderStatus(orderId, 'Cancelled');
+        setOrderState({ orders: saved.orders, storageWarning: saved.storageWarning });
+      },
     });
 
     controllerRef.current = controller;
@@ -302,6 +328,12 @@ export function CallPanel() {
       setSnapshot(next);
     });
   }, [coordinator]);
+
+  const handleResetDemoData = useCallback(() => {
+    const reset = resetDemoOrders();
+    setOrderState({ orders: reset.orders, storageWarning: reset.storageWarning });
+    controllerRef.current?.clearSessionToken();
+  }, []);
 
   const isChecking = snapshot.phase === 'checking';
   const isActive = snapshot.phase === 'active';
@@ -475,6 +507,40 @@ export function CallPanel() {
               ))}
             </ul>
           )}
+        </div>
+
+        <div className="orders-section">
+          <div className="orders-header-row">
+            <div>
+              <h3>Demo Orders ({orderState.orders.length})</h3>
+              <p className="muted small">
+                Cancellations update immediately and persist in this browser across calls.
+              </p>
+            </div>
+            <button type="button" className="btn" onClick={handleResetDemoData}>
+              Reset demo data
+            </button>
+          </div>
+
+          {orderState.storageWarning && (
+            <p className="alert warn">{orderState.storageWarning}</p>
+          )}
+
+          <div className="orders-grid">
+            {orderState.orders.map((order) => (
+              <div key={order.orderId} className="order-row-card">
+                <div className="order-row-top">
+                  <strong>{order.orderId}</strong>
+                  <span className={getOrderStatusBadgeClass(order.status)}>{order.status}</span>
+                </div>
+                <div className="small">
+                  {order.customerName} (digits: <code>{order.phoneLast4}</code>) — {order.item} (
+                  {order.valueFormatted}, {order.paymentMethod})
+                </div>
+                <div className="muted small">{order.deliveryEstimate}</div>
+              </div>
+            ))}
+          </div>
         </div>
       </div>
     </section>

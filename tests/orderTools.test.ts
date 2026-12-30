@@ -4,7 +4,11 @@ import {
   MAX_FAILED_VERIFICATION_ATTEMPTS,
   UNIFORM_VERIFICATION_ERROR,
   VERIFICATION_LOCKED_ERROR,
+  classifyConfirmationResponse,
+  containsUnauthorizedCancelledClaim,
+  executeCancelOrder,
   executeGetOrderDetails,
+  getEffectiveServerOrder,
 } from '../shared/orderTools.ts';
 
 const FIXED_NOW = Date.UTC(2026, 11, 30, 8, 0, 0);
@@ -87,4 +91,121 @@ test('executeGetOrderDetails locks out after MAX_FAILED_VERIFICATION_ATTEMPTS', 
     assert.strictEqual(locked.code, 'VERIFICATION_LOCKED');
     assert.strictEqual(locked.message, VERIFICATION_LOCKED_ERROR);
   }
+});
+
+test('executeCancelOrder requires verification first and refuses non-Processing orders in code', () => {
+  const unverified = executeCancelOrder({
+    verifiedOrderId: null,
+    requestedOrderId: 'ORD-103',
+    pendingCancelOrderId: null,
+    confirmedOnThisTurn: true,
+    nowMs: FIXED_NOW,
+  });
+  assert.strictEqual(unverified.ok, false);
+  assert.strictEqual(unverified.code, 'NEEDS_VERIFICATION');
+
+  // ORD-101 is Out for Delivery: must be refused in code with refuse-at-door option
+  const outForDelivery = executeCancelOrder({
+    verifiedOrderId: 'ORD-101',
+    requestedOrderId: 'ORD-101',
+    pendingCancelOrderId: 'ORD-101',
+    confirmedOnThisTurn: true,
+    nowMs: FIXED_NOW,
+  });
+  assert.strictEqual(outForDelivery.ok, false);
+  assert.strictEqual(outForDelivery.code, 'NOT_CANCELLABLE');
+  assert.match(outForDelivery.reply, /can't cancel/i);
+  assert.match(outForDelivery.reply, /refuse .*at your door/i);
+
+  // ORD-105 is Shipped: must be refused in code with refuse-at-door option
+  const shipped = executeCancelOrder({
+    verifiedOrderId: 'ORD-105',
+    requestedOrderId: 'ORD-105',
+    pendingCancelOrderId: 'ORD-105',
+    confirmedOnThisTurn: true,
+    nowMs: FIXED_NOW,
+  });
+  assert.strictEqual(shipped.ok, false);
+  assert.strictEqual(shipped.code, 'NOT_CANCELLABLE');
+  assert.match(shipped.reply, /can't cancel/i);
+  assert.match(shipped.reply, /refuse .*at your door/i);
+
+  // ORD-102 is Delivered: must be refused in code
+  const delivered = executeCancelOrder({
+    verifiedOrderId: 'ORD-102',
+    requestedOrderId: 'ORD-102',
+    pendingCancelOrderId: 'ORD-102',
+    confirmedOnThisTurn: true,
+    nowMs: FIXED_NOW,
+  });
+  assert.strictEqual(delivered.ok, false);
+  assert.strictEqual(delivered.code, 'NOT_CANCELLABLE');
+});
+
+test('executeCancelOrder enforces two-step confirmation for ORD-103 and checks negation wins', () => {
+  const step1 = executeCancelOrder({
+    verifiedOrderId: 'ORD-103',
+    requestedOrderId: 'ORD-103',
+    pendingCancelOrderId: null,
+    confirmedOnThisTurn: false,
+    nowMs: FIXED_NOW,
+  });
+  assert.strictEqual(step1.ok, false);
+  assert.strictEqual(step1.code, 'NEEDS_CONFIRMATION');
+  assert.match(step1.reply, /ORD-103/);
+  assert.match(step1.reply, /Green Tea Face Wash \+ Toner/);
+  assert.ok(!/\bcancelled\b/i.test(step1.reply));
+
+  const step2 = executeCancelOrder({
+    verifiedOrderId: 'ORD-103',
+    requestedOrderId: 'ORD-103',
+    pendingCancelOrderId: 'ORD-103',
+    confirmedOnThisTurn: true,
+    nowMs: FIXED_NOW,
+  });
+  assert.strictEqual(step2.ok, true);
+  assert.strictEqual(step2.code, 'CANCELLED');
+  assert.strictEqual(step2.orderId, 'ORD-103');
+  assert.match(step2.reply, /ORD-103/);
+  assert.match(step2.reply, /Green Tea Face Wash \+ Toner/);
+  assert.match(step2.reply, /cancelled/i);
+
+  // Negation always wins over affirmative tokens
+  assert.strictEqual(classifyConfirmationResponse('haan, mat karo'), 'declined');
+  assert.strictEqual(classifyConfirmationResponse("yes, don't cancel"), 'declined');
+  assert.strictEqual(classifyConfirmationResponse('no'), 'declined');
+  assert.strictEqual(classifyConfirmationResponse('what is shipping cost?'), 'other');
+  assert.strictEqual(classifyConfirmationResponse('yes, cancel it'), 'confirmed');
+  assert.strictEqual(classifyConfirmationResponse('haan kar do'), 'confirmed');
+});
+
+test('getEffectiveServerOrder applies Cancelled monotonically only to Processing and unauthorized claim guard catches premature cancelled wording', () => {
+  const ord103Cancelled = getEffectiveServerOrder('ORD-103', ['ORD-103'], FIXED_NOW);
+  assert.strictEqual(ord103Cancelled?.status, 'Cancelled');
+
+  // Cannot apply Cancelled to ORD-101 (Out for Delivery) via client list
+  const ord101StillOut = getEffectiveServerOrder('ORD-101', ['ORD-101'], FIXED_NOW);
+  assert.strictEqual(ord101StillOut?.status, 'Out for Delivery');
+
+  assert.strictEqual(
+    containsUnauthorizedCancelledClaim('Your order ORD-103 has been cancelled.', {
+      toolSucceeded: false,
+      verifiedOrderStatus: 'Processing',
+    }),
+    true,
+  );
+  assert.strictEqual(
+    containsUnauthorizedCancelledClaim('Your order ORD-103 has been cancelled.', {
+      toolSucceeded: true,
+      verifiedOrderStatus: 'Processing',
+    }),
+    false,
+  );
+  assert.strictEqual(
+    containsUnauthorizedCancelledClaim('Your order ORD-103 is Cancelled.', {
+      toolSucceeded: false,
+      verifiedOrderStatus: 'Cancelled',
+    }),
+    false,
+  );
 });

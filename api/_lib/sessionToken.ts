@@ -6,8 +6,18 @@ export interface SessionState {
   callSessionId: string;
   verifiedOrderId: string | null; // Strictly one verified order at a time
   failedAttempts: number;
+  pendingCancelOrderId: string | null;
+  cancelledOrderIds: string[];
   exp: number;
 }
+
+export type SignSessionInput = {
+  callSessionId: string;
+  verifiedOrderId: string | null;
+  failedAttempts: number;
+  pendingCancelOrderId?: string | null;
+  cancelledOrderIds?: readonly string[];
+};
 
 /**
  * Derives a dedicated HMAC signing key from GEMINI_API_KEY using domain separation,
@@ -20,7 +30,7 @@ export function deriveSessionSigningKey(apiKey: string): Buffer {
 }
 
 export function signSessionToken(
-  state: Omit<SessionState, 'exp'>,
+  state: SignSessionInput,
   apiKey: string,
   nowMs: number = Date.now(),
   ttlMs: number = SESSION_TTL_MS,
@@ -29,6 +39,8 @@ export function signSessionToken(
     callSessionId: state.callSessionId,
     verifiedOrderId: state.verifiedOrderId,
     failedAttempts: Math.max(0, Math.floor(state.failedAttempts)),
+    pendingCancelOrderId: state.pendingCancelOrderId ?? null,
+    cancelledOrderIds: [...new Set((state.cancelledOrderIds ?? []).map((id) => id.trim().toUpperCase()).filter(Boolean))],
     exp: nowMs + ttlMs,
   };
   const encodedPayload = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
@@ -80,7 +92,13 @@ export function verifySessionToken(
     typeof obj.exp !== 'number' ||
     nowMs > obj.exp ||
     typeof obj.failedAttempts !== 'number' ||
-    (obj.verifiedOrderId !== null && typeof obj.verifiedOrderId !== 'string')
+    (obj.verifiedOrderId !== null && typeof obj.verifiedOrderId !== 'string') ||
+    (obj.pendingCancelOrderId !== undefined &&
+      obj.pendingCancelOrderId !== null &&
+      typeof obj.pendingCancelOrderId !== 'string') ||
+    (obj.cancelledOrderIds !== undefined &&
+      (!Array.isArray(obj.cancelledOrderIds) ||
+        obj.cancelledOrderIds.some((id) => typeof id !== 'string')))
   ) {
     return null;
   }
@@ -89,6 +107,15 @@ export function verifySessionToken(
     callSessionId: obj.callSessionId,
     verifiedOrderId: obj.verifiedOrderId,
     failedAttempts: Math.max(0, Math.floor(obj.failedAttempts)),
+    pendingCancelOrderId:
+      typeof obj.pendingCancelOrderId === 'string' ? obj.pendingCancelOrderId : null,
+    cancelledOrderIds: Array.isArray(obj.cancelledOrderIds)
+      ? [
+          ...new Set(
+            obj.cancelledOrderIds.map((id) => String(id).trim().toUpperCase()).filter(Boolean),
+          ),
+        ]
+      : [],
     exp: obj.exp,
   };
 }
