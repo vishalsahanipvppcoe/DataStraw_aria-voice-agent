@@ -194,6 +194,43 @@ export interface TtsDriver {
   cancel: () => void;
 }
 
+export const MAX_COALESCED_TTS_CHARS = 130;
+
+/**
+ * Joins adjacent short sentences up to `maxChars` so normal replies play in a single
+ * continuous SpeechSynthesis utterance without audible inter-sentence pauses, while
+ * long/Detailed replies stay chunked cleanly under Chrome's remote-TTS ~15s cutoff.
+ */
+export function coalesceSpeechChunks(
+  sentences: readonly string[],
+  maxChars = MAX_COALESCED_TTS_CHARS,
+): string[] {
+  const chunks: string[] = [];
+  let current = '';
+
+  for (const raw of sentences) {
+    const sentence = raw.trim();
+    if (!sentence) {
+      continue;
+    }
+    if (!current) {
+      current = sentence;
+      continue;
+    }
+    if (current.length + 1 + sentence.length <= maxChars) {
+      current = `${current} ${sentence}`;
+    } else {
+      chunks.push(current);
+      current = sentence;
+    }
+  }
+
+  if (current) {
+    chunks.push(current);
+  }
+  return chunks;
+}
+
 export function computeWatchdogMs(chunkText: string, rate = 1.0): number {
   const safeRate = Math.max(0.5, rate);
   const maxBudgetMs = Math.round(45000 / safeRate);
@@ -201,8 +238,8 @@ export function computeWatchdogMs(chunkText: string, rate = 1.0): number {
 }
 
 /**
- * Speaks text sentence-by-sentence with a per-chunk watchdog timer so stuck
- * Chrome SpeechSynthesis callbacks never freeze the call in Speaking state.
+ * Speaks text chunk-by-chunk (coalescing short sentences to minimize pauses) with a
+ * per-chunk watchdog timer so stuck Chrome SpeechSynthesis callbacks never freeze Speaking.
  */
 export function speakWithWatchdog(params: {
   text: string;
@@ -212,7 +249,7 @@ export function speakWithWatchdog(params: {
   onFirstSound?: () => void;
   onComplete: (info: { watchdogTriggered: boolean; cancelled: boolean }) => void;
 }): { cancel: () => void } {
-  const chunks = splitIntoSentences(params.text);
+  const chunks = coalesceSpeechChunks(splitIntoSentences(params.text));
   if (chunks.length === 0) {
     params.onComplete({ watchdogTriggered: false, cancelled: false });
     return { cancel: () => undefined };
@@ -412,6 +449,18 @@ export class RecognitionSupervisor {
     if (!this.instance) {
       this.launch();
     }
+  }
+
+  /**
+   * Restarts active mic listening cleanly after a mid-call STT language toggle
+   * without counting against consecutive auto-restarts.
+   */
+  switchRecognitionLanguage() {
+    if (!this.callActive || this.pausedForTts) {
+      return;
+    }
+    this.pauseForTts();
+    this.resumeAfterTts();
   }
 
   stopAll() {

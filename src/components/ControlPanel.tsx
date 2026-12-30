@@ -8,6 +8,7 @@ import {
   type VoiceSettings,
 } from '../settings/voiceSettings.ts';
 import {
+  checkVoiceLanguageMismatch,
   getApprovedFemaleVoices,
   getHindiVoiceNotice,
   type VoiceOptionLike,
@@ -38,8 +39,10 @@ export function ControlPanel({
 }: ControlPanelProps) {
   const approvedVoices = getApprovedFemaleVoices(voices);
   const hindiVoiceNotice = getHindiVoiceNotice(voices);
-  const effectiveSelectedVoiceName =
-    settings.preferredVoiceName || approvedVoices[0]?.name || '';
+  const manualVoiceObj = settings.preferredVoiceName
+    ? approvedVoices.find((v) => v.name.toLowerCase() === settings.preferredVoiceName.toLowerCase())
+    : null;
+  const voiceMismatchNotice = checkVoiceLanguageMismatch(manualVoiceObj, settings.language);
 
   return (
     <section className="diag-card control-panel-card" aria-label="Voice Control Panel">
@@ -153,15 +156,18 @@ export function ControlPanel({
             ))}
           </div>
           <p className="muted small">
-            Mic listens in <code>hi-IN</code> when set to Hindi, or <code>en-IN</code> for English,
-            Hinglish &amp; Auto-detect. Auto-detect mirrors your spoken language turn-by-turn.
+            Mic starts in <code>hi-IN</code> for Hindi, or <code>en-IN</code> for English/Hinglish.{' '}
+            <strong>Auto-detect does not reliably recognize spoken Hindi on en-IN</strong> — use
+            the mid-call <strong>Mic</strong> toggle or select Hindi mode when speaking Devanagari
+            Hindi.
           </p>
         </div>
 
         <div className="control-block">
           <div className="control-label-row">
             <span>
-              <strong>Voices ({approvedVoices.length} female):</strong>
+              <strong>Voices ({approvedVoices.length} female):</strong>{' '}
+              {settings.preferredVoiceName ? 'Manual' : 'Auto (Google हिन्दी / EN)'}
             </span>
             <span className="badge ok">Live next reply</span>
           </div>
@@ -169,8 +175,20 @@ export function ControlPanel({
             <p className="alert warn">No approved female voices detected in this browser yet.</p>
           ) : (
             <ul className="voice-list">
+              <li className="voice-item-row">
+                <button
+                  type="button"
+                  className={!settings.preferredVoiceName ? 'btn active' : 'btn'}
+                  onClick={() => onChange({ ...settings, preferredVoiceName: '' })}
+                >
+                  {!settings.preferredVoiceName ? 'Selected' : 'Use'}
+                </button>
+                <span className="small voice-item-name">
+                  Auto by language <span className="muted">(Google हिन्दी for HI/Hinglish, EN female for English)</span>
+                </span>
+              </li>
               {approvedVoices.map((voice) => {
-                const isSelected = voice.name === effectiveSelectedVoiceName;
+                const isSelected = voice.name === settings.preferredVoiceName;
                 return (
                   <li key={`${voice.name}-${voice.lang}`} className="voice-item-row">
                     <button
@@ -196,6 +214,7 @@ export function ControlPanel({
               })}
             </ul>
           )}
+          {voiceMismatchNotice && <p className="alert warn">{voiceMismatchNotice}</p>}
           {hindiVoiceNotice && <p className="muted small">{hindiVoiceNotice}</p>}
           {previewNotice && <p className="alert warn">{previewNotice}</p>}
         </div>

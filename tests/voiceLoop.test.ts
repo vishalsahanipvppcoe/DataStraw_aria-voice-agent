@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 import {
   BROWSER_CHAT_TIMEOUT_MS,
   FIXED_ERROR_SPEECH,
+  MAX_COALESCED_TTS_CHARS,
   RecognitionSupervisor,
   UTTERANCE_MAX_WAIT_MS,
   UTTERANCE_SETTLE_MS,
   VoiceConversationController,
   capConversationHistory,
+  coalesceSpeechChunks,
   computeWatchdogMs,
   requestChatReply,
   speakWithWatchdog,
@@ -15,6 +17,7 @@ import {
   type TtsDriver,
 } from '../src/call/voiceLoop.ts';
 import {
+  checkVoiceLanguageMismatch,
   getHindiVoiceNotice,
   selectFemaleVoiceForText,
 } from '../src/speech/voiceSelector.ts';
@@ -1088,4 +1091,109 @@ test('computeWatchdogMs scales cleanly at 0.7x, preferredVoiceName honors approv
   await new Promise((r) => setTimeout(r, 20));
   assert.strictEqual(supervisor.isPausedForTts(), false);
   controller.endSession();
+});
+
+test('Voice selector defaults Google हिन्दी for Hindi/Hinglish, female English for English, warns on mismatch, and coalesces short TTS chunks', async () => {
+  const voices = [
+    { name: 'Microsoft Heera - English (India)', lang: 'en-IN' },
+    { name: 'Google हिन्दी', lang: 'hi-IN' },
+  ];
+
+  // Auto default (no manual voice): Hindi & Hinglish -> Google हिन्दी; English -> Microsoft Heera
+  const defaultEnglish = selectFemaleVoiceForText(
+    'Your shipping is free above 499.',
+    voices,
+    '',
+    'Auto-detect',
+  );
+  assert.strictEqual(defaultEnglish.voice?.name, 'Microsoft Heera - English (India)');
+  assert.strictEqual(defaultEnglish.warning, null);
+
+  const defaultHinglish = selectFemaleVoiceForText(
+    'Aapka order ORD-103 abhi Processing mein hai.',
+    voices,
+    '',
+    'Auto-detect',
+  );
+  assert.strictEqual(defaultHinglish.voice?.name, 'Google हिन्दी');
+  assert.strictEqual(defaultHinglish.warning, null);
+
+  const defaultHindi = selectFemaleVoiceForText('आपका ऑर्डर रद्द कर दिया गया है।', voices, '', 'Hindi');
+  assert.strictEqual(defaultHindi.voice?.name, 'Google हिन्दी');
+  assert.strictEqual(defaultHindi.warning, null);
+
+  // Manual choice preserved with mismatch warnings when needed
+  const manualHeeraHinglish = selectFemaleVoiceForText(
+    'Aapka order cancel ho sakta hai.',
+    voices,
+    'Microsoft Heera - English (India)',
+    'Hinglish',
+  );
+  assert.strictEqual(manualHeeraHinglish.voice?.name, 'Microsoft Heera - English (India)');
+  assert.match(manualHeeraHinglish.warning ?? '', /Google हिन्दी/);
+
+  const manualGoogleEnglish = selectFemaleVoiceForText(
+    'Hello, how can I help you today?',
+    voices,
+    'Google हिन्दी',
+    'English',
+  );
+  assert.strictEqual(manualGoogleEnglish.voice?.name, 'Google हिन्दी');
+  assert.match(manualGoogleEnglish.warning ?? '', /Hindi voice/);
+
+  assert.match(
+    checkVoiceLanguageMismatch({ name: 'Microsoft Heera', lang: 'en-IN' }, 'Hinglish') ?? '',
+    /Google हिन्दी/,
+  );
+
+  // Coalescing joins short 2-sentence replies <= 130 chars while keeping long replies split cleanly
+  assert.strictEqual(MAX_COALESCED_TTS_CHARS, 130);
+  const shortMerged = coalesceSpeechChunks([
+    'Haan, main sun sakti hoon!',
+    'Bataiye, kya madad kar sakti hoon?',
+  ]);
+  assert.strictEqual(shortMerged.length, 1);
+
+  const longSplit = coalesceSpeechChunks([
+    'This is a long first sentence with detailed shipping rules for Aura Skincare orders under 499.',
+    'And this is a second detailed sentence explaining return and damage reporting policy windows cleanly.',
+  ]);
+  assert.strictEqual(longSplit.length, 2);
+
+  // speakWithWatchdog sends short 2-sentence reply as 1 single utterance
+  const spokenChunks: string[] = [];
+  await new Promise<void>((resolve) => {
+    speakWithWatchdog({
+      text: 'Hello Priya! Your order is on the way.',
+      driver: {
+        speakChunk: (c, h) => {
+          spokenChunks.push(c);
+          h.onStart();
+          h.onEnd();
+        },
+        cancel: () => undefined,
+      },
+      onComplete: () => resolve(),
+    });
+  });
+  assert.strictEqual(spokenChunks.length, 1);
+
+  // switchRecognitionLanguage restarts cleanly without consuming consecutiveRestarts
+  let launchCount = 0;
+  const switchSupervisor = new RecognitionSupervisor({
+    createRecognition: (h) => {
+      launchCount += 1;
+      return { start: () => h.onStart(), stop: () => h.onEnd(), abort: () => undefined };
+    },
+    onListeningChange: () => undefined,
+    onFinalTranscript: () => undefined,
+    onInterimTranscript: () => undefined,
+    onMicStatus: () => undefined,
+  });
+  switchSupervisor.startCallListening();
+  assert.strictEqual(launchCount, 1);
+  switchSupervisor.switchRecognitionLanguage();
+  assert.strictEqual(launchCount, 2);
+  assert.strictEqual(switchSupervisor.getRestartCount(), 0);
+  switchSupervisor.stopAll();
 });

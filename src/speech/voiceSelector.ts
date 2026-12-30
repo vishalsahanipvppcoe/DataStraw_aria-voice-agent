@@ -1,3 +1,9 @@
+import {
+  detectLanguageFromUtterance,
+  type SupportedReplyLanguage,
+  type VoiceLanguageSetting,
+} from '../../shared/localizedReplies.ts';
+
 export interface VoiceOptionLike {
   name: string;
   lang: string;
@@ -92,17 +98,88 @@ export function buildVoicePreviewText(voice: VoiceOptionLike): string {
   return "Hello! I'm Aria from Aura Skincare support. How can I help you today?";
 }
 
+function findPreferredHindiVoice<T extends VoiceOptionLike>(voices: readonly T[]): T | null {
+  for (const allowed of APPROVED_HINDI_FEMALE_VOICES) {
+    const match = voices.find(
+      (v) => v.lang.toLowerCase().startsWith('hi') && matchesVoiceName(v.name, allowed),
+    );
+    if (match) {
+      return match;
+    }
+  }
+  return null;
+}
+
+function findDefaultEnglishVoice<T extends VoiceOptionLike>(voices: readonly T[]): T | null {
+  // Prefer a non-Hindi English female voice first for English replies
+  for (const allowed of APPROVED_ENGLISH_FEMALE_VOICES) {
+    const match = voices.find(
+      (v) => !v.lang.toLowerCase().startsWith('hi') && matchesVoiceName(v.name, allowed),
+    );
+    if (match) {
+      return match;
+    }
+  }
+  for (const allowed of APPROVED_ENGLISH_FEMALE_VOICES) {
+    const match = voices.find((v) => matchesVoiceName(v.name, allowed));
+    if (match) {
+      return match;
+    }
+  }
+  return null;
+}
+
+function resolveVoiceTargetLanguage(
+  text: string,
+  languageSetting?: VoiceLanguageSetting,
+): SupportedReplyLanguage {
+  if (containsDevanagari(text)) {
+    return 'Hindi';
+  }
+  const detected = detectLanguageFromUtterance(text);
+  if (detected === 'Hinglish') {
+    return 'Hinglish';
+  }
+  if (languageSetting === 'Hinglish') {
+    return 'Hinglish';
+  }
+  return 'English';
+}
+
+export function checkVoiceLanguageMismatch(
+  voice: VoiceOptionLike | null | undefined,
+  languageSetting: VoiceLanguageSetting,
+): string | null {
+  if (!voice) {
+    return null;
+  }
+  const isHindiVoice = voice.lang.toLowerCase().startsWith('hi');
+  if (languageSetting === 'Hindi' && !isHindiVoice) {
+    return `Selected voice (${voice.name}) is not a Hindi voice; Devanagari Hindi replies will use Google हिन्दी instead.`;
+  }
+  if (languageSetting === 'Hinglish' && !isHindiVoice) {
+    return `Selected voice (${voice.name}) is an English voice; Google हिन्दी is recommended for natural Hinglish.`;
+  }
+  if (languageSetting === 'English' && isHindiVoice) {
+    return `Selected voice (${voice.name}) is a Hindi voice; an English female voice may sound clearer for English replies.`;
+  }
+  return null;
+}
+
 /**
- * Selects an approved female voice suitable for the text.
- * Never sends Devanagari Hindi text to an English-only voice like Microsoft Heera,
- * and never silently falls back to an unapproved or male voice.
+ * Selects an approved female voice suitable for the text:
+ * - Default (no manual voice): Google हिन्दी for Hindi & Hinglish; English female voice for English.
+ * - Manual selection: honored with a mismatch warning when needed, except Devanagari Hindi text
+ *   always blocks English-only voices like Microsoft Heera.
  */
 export function selectFemaleVoiceForText<T extends VoiceOptionLike>(
   text: string,
   voices: readonly T[],
   preferredVoiceName?: string,
+  languageSetting?: VoiceLanguageSetting,
 ): VoiceSelectionResult<T> {
   const isHindiText = containsDevanagari(text);
+  const targetLang = resolveVoiceTargetLanguage(text, languageSetting);
   const trimmedPref = preferredVoiceName?.trim() ?? '';
 
   if (isHindiText) {
@@ -114,13 +191,12 @@ export function selectFemaleVoiceForText<T extends VoiceOptionLike>(
         return { voice: preferredHindi, canSpeak: true, isHindiText: true, warning: null };
       }
     }
-    for (const allowed of APPROVED_HINDI_FEMALE_VOICES) {
-      const match = voices.find(
-        (v) => v.lang.toLowerCase().startsWith('hi') && matchesVoiceName(v.name, allowed),
-      );
-      if (match) {
-        return { voice: match, canSpeak: true, isHindiText: true, warning: null };
-      }
+    const hindiVoice = findPreferredHindiVoice(voices);
+    if (hindiVoice) {
+      const mismatchWarn = trimmedPref
+        ? `Manual voice "${trimmedPref}" cannot speak Devanagari Hindi cleanly; using ${hindiVoice.name} for this reply.`
+        : null;
+      return { voice: hindiVoice, canSpeak: true, isHindiText: true, warning: mismatchWarn };
     }
     return {
       voice: null,
@@ -136,15 +212,27 @@ export function selectFemaleVoiceForText<T extends VoiceOptionLike>(
       (v) => v.name.toLowerCase() === trimmedPref.toLowerCase(),
     );
     if (preferredApproved) {
-      return { voice: preferredApproved, canSpeak: true, isHindiText: false, warning: null };
+      const isHindiVoice = preferredApproved.lang.toLowerCase().startsWith('hi');
+      let warning: string | null = null;
+      if (targetLang === 'Hinglish' && !isHindiVoice) {
+        warning = `Manual voice "${preferredApproved.name}" is an English voice; Google हिन्दी usually sounds more natural for Hinglish.`;
+      } else if (targetLang === 'English' && isHindiVoice) {
+        warning = `Manual voice "${preferredApproved.name}" is a Hindi voice; an English female voice may sound clearer for English replies.`;
+      }
+      return { voice: preferredApproved, canSpeak: true, isHindiText: false, warning };
     }
   }
 
-  for (const allowed of APPROVED_ENGLISH_FEMALE_VOICES) {
-    const match = voices.find((v) => matchesVoiceName(v.name, allowed));
-    if (match) {
-      return { voice: match, canSpeak: true, isHindiText: false, warning: null };
+  if (targetLang === 'Hinglish') {
+    const hindiDefault = findPreferredHindiVoice(voices);
+    if (hindiDefault) {
+      return { voice: hindiDefault, canSpeak: true, isHindiText: false, warning: null };
     }
+  }
+
+  const englishDefault = findDefaultEnglishVoice(voices);
+  if (englishDefault) {
+    return { voice: englishDefault, canSpeak: true, isHindiText: false, warning: null };
   }
 
   return {

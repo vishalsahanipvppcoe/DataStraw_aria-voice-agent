@@ -6,7 +6,6 @@ import {
   type ParsedStatusResult,
 } from '../call/callState.ts';
 import {
-  DEFAULT_STT_LANG,
   RecognitionSupervisor,
   UTTERANCE_SETTLE_MS,
   VoiceConversationController,
@@ -69,7 +68,9 @@ export function CallPanel({
     voicesRef.current = voices;
   }, [voices]);
 
-  const activeSttLangRef = useRef<string>(DEFAULT_STT_LANG);
+  const activeSttLangRef = useRef<'en-IN' | 'hi-IN'>('en-IN');
+  const [activeSttLang, setActiveSttLang] = useState<'en-IN' | 'hi-IN'>('en-IN');
+  const supervisorRef = useRef<RecognitionSupervisor | null>(null);
 
   const capabilities = useMemo(
     () =>
@@ -208,6 +209,7 @@ export function CallPanel({
           text,
           currentVoices,
           voiceSettingsRef.current.preferredVoiceName,
+          voiceSettingsRef.current.language,
         );
         if (!selection.canSpeak || !selection.voice) {
           return {
@@ -219,9 +221,13 @@ export function CallPanel({
 
         const chosenVoice = selection.voice;
         const activeRate = voiceSettingsRef.current.speed;
+        let cancelledPriorQueue = false;
         const driver: TtsDriver = {
           speakChunk: (chunkText, handlers) => {
-            window.speechSynthesis.cancel();
+            if (!cancelledPriorQueue) {
+              window.speechSynthesis.cancel();
+              cancelledPriorQueue = true;
+            }
             const utterance = new SpeechSynthesisUtterance(chunkText);
             utterance.voice = chosenVoice;
             utterance.lang = chosenVoice.lang;
@@ -239,7 +245,7 @@ export function CallPanel({
         return {
           driver,
           rate: activeRate,
-          warning: null,
+          warning: selection.warning,
         };
       },
       onStatusChange: (status) => {
@@ -272,11 +278,13 @@ export function CallPanel({
       getVoiceSettings: () => voiceSettingsRef.current,
     });
 
+    supervisorRef.current = supervisor;
     controllerRef.current = controller;
 
     return () => {
       controller.endSession();
       controllerRef.current = null;
+      supervisorRef.current = null;
     };
   }, [capabilities.hasSynthesis]);
 
@@ -338,8 +346,10 @@ export function CallPanel({
       })
       .then((outcome) => {
         if (outcome.started) {
-          activeSttLangRef.current =
-            voiceSettingsRef.current.language === 'Hindi' ? 'hi-IN' : DEFAULT_STT_LANG;
+          const initialLang: 'en-IN' | 'hi-IN' =
+            voiceSettingsRef.current.language === 'Hindi' ? 'hi-IN' : 'en-IN';
+          activeSttLangRef.current = initialLang;
+          setActiveSttLang(initialLang);
           controllerRef.current?.startSession();
         }
       });
@@ -352,6 +362,14 @@ export function CallPanel({
       setSnapshot(next);
     });
   }, [coordinator]);
+
+  const handleToggleMicLang = useCallback(() => {
+    const nextLang: 'en-IN' | 'hi-IN' =
+      activeSttLangRef.current === 'hi-IN' ? 'en-IN' : 'hi-IN';
+    activeSttLangRef.current = nextLang;
+    setActiveSttLang(nextLang);
+    supervisorRef.current?.switchRecognitionLanguage();
+  }, []);
 
   const handleResetDemoData = useCallback(() => {
     const reset = resetDemoOrders();
@@ -485,6 +503,15 @@ export function CallPanel({
             onClick={handleEndCall}
           >
             End Call
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={!isActive}
+            onClick={handleToggleMicLang}
+            title="Switch browser speech recognition between English/Hinglish (en-IN) and Hindi (hi-IN) mid-call"
+          >
+            Mic: {activeSttLang === 'hi-IN' ? 'Hindi (hi-IN)' : 'EN / Hinglish (en-IN)'}
           </button>
           <span className="call-status-pill">
             <strong>Status:</strong> {callStatusLabel}
