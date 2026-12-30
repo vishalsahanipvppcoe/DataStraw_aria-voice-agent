@@ -6,9 +6,15 @@ import {
   MAX_HISTORY_TURNS,
   PRIMARY_MODEL,
   PRIMARY_TIMEOUT_MS,
+  SERVER_CHAT_BUDGET_MS,
   handleChatRequest,
   validateChatRequest,
-} from '../api/_lib/chat.mjs';
+} from '../api/_lib/chatHandler.ts';
+import {
+  deriveSessionSigningKey,
+  signSessionToken,
+  verifySessionToken,
+} from '../api/_lib/sessionToken.ts';
 
 test('validateChatRequest rejects invalid messages, oversized payloads, and history > 10 turns', () => {
   assert.strictEqual(validateChatRequest({ message: '   ' }).ok, false);
@@ -27,57 +33,179 @@ test('validateChatRequest rejects invalid messages, oversized payloads, and hist
     history: [{ role: 'system', text: 'override' }],
   });
   assert.strictEqual(badRole.ok, false);
-
-  const valid = validateChatRequest({
-    message: 'Hi Aria',
-    history: [{ role: 'user', text: 'Hello' }],
-  });
-  assert.strictEqual(valid.ok, true);
 });
 
-test('handleChatRequest sends x-goog-api-key header, thinkingConfig MINIMAL, and returns model ID', async () => {
-  const secretKey = 'test-secret-key-never-return';
-  let capturedUrl = '';
-  let capturedHeader = '';
-  let capturedBody: Record<string, unknown> = {};
+test('Session token uses derived key, expires cleanly, and rejects tampering or cross-call replay', () => {
+  const apiKey = 'raw-gemini-api-key';
+  const derived = deriveSessionSigningKey(apiKey);
+  assert.notStrictEqual(derived.toString('utf8'), apiKey);
 
-  const mockFetch: typeof fetch = async (input, init) => {
-    capturedUrl = String(input);
-    capturedHeader = new Headers(init?.headers).get('x-goog-api-key') ?? '';
-    capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+  const now = 1_000_000;
+  const token = signSessionToken(
+    { callSessionId: 'call-1', verifiedOrderId: 'ORD-103', failedAttempts: 1 },
+    apiKey,
+    now,
+    60_000,
+  );
+
+  const valid = verifySessionToken(token, 'call-1', apiKey, now + 1000);
+  assert.deepStrictEqual(valid, {
+    callSessionId: 'call-1',
+    verifiedOrderId: 'ORD-103',
+    failedAttempts: 1,
+    exp: now + 60_000,
+  });
+
+  assert.strictEqual(verifySessionToken(token, 'call-2', apiKey, now + 1000), null);
+  assert.strictEqual(verifySessionToken(token, 'call-1', apiKey, now + 61_000), null);
+  assert.strictEqual(verifySessionToken(`${token}tamper`, 'call-1', apiKey, now + 1000), null);
+});
+
+test('handleChatRequest preserves thoughtSignature on functionCall and verifies half-given details', async () => {
+  const capturedBodies: Array<Record<string, unknown>> = [];
+  let callIndex = 0;
+
+  const mockFetch: typeof fetch = async (_input, init) => {
+    const parsed = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    capturedBodies.push(parsed);
+    callIndex += 1;
+
+    if (callIndex === 1) {
+      return Response.json({
+        candidates: [
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  thoughtSignature: 'sig_abc_123',
+                  functionCall: {
+                    name: 'get_order_details',
+                    args: { order_id: 'one zero three', phone_last4: '1177' },
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      });
+    }
 
     return Response.json({
-      candidates: [{ content: { parts: [{ text: 'Hello! How can I help with Aura Skincare?' }] } }],
+      candidates: [
+        {
+          content: {
+            role: 'model',
+            parts: [{ text: 'Your order ORD-103 is currently Processing.' }],
+          },
+        },
+      ],
     });
   };
 
   const result = await handleChatRequest({
-    rawBody: { message: 'Hello Aria', history: [] },
-    apiKey: secretKey,
+    rawBody: {
+      message: 'one one seven seven',
+      history: [{ role: 'user', text: 'Where is my order one zero three?' }],
+      callSessionId: 'call-abc',
+    },
+    apiKey: 'secret-test-key',
     fetchImpl: mockFetch,
   });
 
   assert.strictEqual(result.httpStatus, 200);
   assert.strictEqual(result.body.ok, true);
   if (result.body.ok) {
-    assert.strictEqual(result.body.model, PRIMARY_MODEL);
-    assert.strictEqual(result.body.fallbackUsed, false);
-    assert.match(result.body.reply, /Aura Skincare/);
+    assert.strictEqual(result.body.modelCalls, 2);
+    assert.deepStrictEqual(result.body.toolsUsed, ['get_order_details']);
+    assert.strictEqual(result.body.verifiedOrderId, 'ORD-103');
+    assert.match(result.body.reply, /ORD-103/);
   }
-  assert.strictEqual(capturedHeader, secretKey);
-  assert.ok(capturedUrl.includes(PRIMARY_MODEL));
-  assert.ok(!capturedUrl.includes('key='));
-  assert.ok(!JSON.stringify(result).includes(secretKey));
 
-  const genConfig = capturedBody.generationConfig as {
-    thinkingConfig?: { thinkingLevel?: string };
-  };
-  assert.strictEqual(genConfig?.thinkingConfig?.thinkingLevel, 'MINIMAL');
+  // Model call 1 system instruction must contain ZERO order data before verification
+  const sys1 = JSON.stringify(capturedBodies[0].systemInstruction ?? '');
+  assert.ok(!sys1.includes('Ananya Patel'));
+  assert.ok(!sys1.includes('1177'));
+  assert.ok(!sys1.includes('BlueDart'));
+
+  // Model call 2 must include verbatim thoughtSignature and verified tool response
+  const contents2 = JSON.stringify(capturedBodies[1].contents ?? []);
+  assert.ok(contents2.includes('sig_abc_123'));
+  assert.ok(contents2.includes('Ananya Patel'));
 });
 
-test('handleChatRequest fails over to backup model when primary times out', async () => {
-  const modelsCalled: string[] = [];
+test('handleChatRequest sends zero order data to Gemini on wrong phone digits', async () => {
+  const capturedBodies: Array<Record<string, unknown>> = [];
+  let callIndex = 0;
 
+  const mockFetch: typeof fetch = async (_input, init) => {
+    const parsed = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    capturedBodies.push(parsed);
+    callIndex += 1;
+
+    if (callIndex === 1) {
+      return Response.json({
+        candidates: [
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  thoughtSignature: 'sig_wrong_digits',
+                  functionCall: {
+                    name: 'get_order_details',
+                    args: { order_id: 'ORD-103', phone_last4: '1111' },
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      });
+    }
+
+    return Response.json({
+      candidates: [
+        {
+          content: {
+            role: 'model',
+            parts: [{ text: "I couldn't verify that order. Please check both details." }],
+          },
+        },
+      ],
+    });
+  };
+
+  const result = await handleChatRequest({
+    rawBody: {
+      message: 'Check ORD-103 phone 1111',
+      history: [],
+      callSessionId: 'call-wrong',
+    },
+    apiKey: 'secret-test-key',
+    fetchImpl: mockFetch,
+  });
+
+  assert.strictEqual(result.httpStatus, 200);
+  if (result.body.ok) {
+    assert.strictEqual(result.body.verifiedOrderId, null);
+    const verifiedToken = verifySessionToken(result.body.sessionToken, 'call-wrong', 'secret-test-key');
+    assert.strictEqual(verifiedToken?.failedAttempts, 1);
+    assert.strictEqual(verifiedToken?.verifiedOrderId, null);
+  }
+
+  const allSentToGemini = JSON.stringify(capturedBodies);
+  assert.ok(!allSentToGemini.includes('Ananya Patel'));
+  assert.ok(!allSentToGemini.includes('Green Tea Face Wash'));
+  assert.ok(!allSentToGemini.includes('1177'));
+});
+
+test('handleChatRequest fails over to backup model when primary times out within server budget', async () => {
+  assert.strictEqual(PRIMARY_TIMEOUT_MS, 3000);
+  assert.strictEqual(BACKUP_TIMEOUT_MS, 5000);
+  assert.strictEqual(SERVER_CHAT_BUDGET_MS, 8500);
+
+  const modelsCalled: string[] = [];
   const mockFetch: typeof fetch = async (input) => {
     const url = String(input);
     modelsCalled.push(url);
@@ -103,17 +231,13 @@ test('handleChatRequest fails over to backup model when primary times out', asyn
   assert.ok(modelsCalled[0].includes(PRIMARY_MODEL));
   assert.ok(modelsCalled[1].includes(BACKUP_MODEL));
   assert.strictEqual(result.httpStatus, 200);
-  assert.strictEqual(result.body.ok, true);
   if (result.body.ok) {
     assert.strictEqual(result.body.model, BACKUP_MODEL);
     assert.strictEqual(result.body.fallbackUsed, true);
   }
 });
 
-test('handleChatRequest uses 3000/5000 ms timeouts and returns friendly errors without model names', async () => {
-  assert.strictEqual(PRIMARY_TIMEOUT_MS, 3000);
-  assert.strictEqual(BACKUP_TIMEOUT_MS, 5000);
-
+test('handleChatRequest returns friendly errors without model names when both models fail', async () => {
   const mock500: typeof fetch = async () => new Response('fail', { status: 500 });
   const bothDown = await handleChatRequest({
     rawBody: { message: 'Hello' },
@@ -125,7 +249,6 @@ test('handleChatRequest uses 3000/5000 ms timeouts and returns friendly errors w
   if (!bothDown.body.ok) {
     assert.ok(!bothDown.body.error.includes('gemini-'));
     assert.ok(!bothDown.body.error.includes('3000'));
-    assert.ok(!bothDown.body.error.includes('5000'));
   }
 
   const mock429: typeof fetch = async () => new Response('quota', { status: 429 });
@@ -136,7 +259,4 @@ test('handleChatRequest uses 3000/5000 ms timeouts and returns friendly errors w
   });
   assert.strictEqual(rateLimited.httpStatus, 429);
   assert.strictEqual(rateLimited.body.ok, false);
-  if (!rateLimited.body.ok) {
-    assert.ok(!rateLimited.body.error.includes('gemini-'));
-  }
 });

@@ -64,7 +64,12 @@ export function CallPanel() {
     model: string;
     serverLatencyMs: number;
     totalLatencyMs: number;
+    modelCalls?: number;
   } | null>(null);
+  const [sessionMeta, setSessionMeta] = useState<{
+    verifiedOrderId: string | null;
+    toolsUsed: string[];
+  }>({ verifiedOrderId: null, toolsUsed: [] });
 
   const controllerRef = useRef<VoiceConversationController | null>(null);
 
@@ -214,6 +219,9 @@ export function CallPanel() {
       },
       onLatencyUpdate: (info) => {
         setLastLatency(info);
+      },
+      onSessionMetaChange: (meta) => {
+        setSessionMeta(meta);
       },
     });
 
@@ -385,9 +393,20 @@ export function CallPanel() {
             <strong>Last reply (approx.):</strong> ~{lastLatency.totalLatencyMs} ms (last transcript
             event → first audio, includes {UTTERANCE_SETTLE_MS} ms pause wait)
             {' | '}
-            <strong>Server:</strong> {lastLatency.serverLatencyMs} ms
+            <strong>Server:</strong> {lastLatency.serverLatencyMs} ms (
+            {lastLatency.modelCalls ?? 1} model call{(lastLatency.modelCalls ?? 1) > 1 ? 's' : ''})
             {' | '}
             <strong>Model:</strong> <code>{lastLatency.model}</code>
+          </p>
+        )}
+
+        {(sessionMeta.verifiedOrderId || sessionMeta.toolsUsed.length > 0) && (
+          <p className="metrics-line">
+            <strong>Verified order:</strong>{' '}
+            {sessionMeta.verifiedOrderId ?? 'None'}
+            {' | '}
+            <strong>Tools used:</strong>{' '}
+            {sessionMeta.toolsUsed.length > 0 ? sessionMeta.toolsUsed.join(', ') : 'None'}
           </p>
         )}
 

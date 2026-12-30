@@ -1,0 +1,93 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  extractCustomerOrderIds,
+  extractCustomerPhoneLast4s,
+  parseOrderId,
+  parsePhoneLast4,
+} from '../shared/spokenNumbers.ts';
+
+test('parseOrderId handles exact, spoken English, Hindi, Devanagari, and Task 1.5 STT variants', () => {
+  assert.deepStrictEqual(parseOrderId('ORD-103'), {
+    orderId: 'ORD-103',
+    needsReadBack: false,
+    source: 'exact',
+  });
+
+  assert.deepStrictEqual(parseOrderId('Mirror order o r d103 digits double 177'), {
+    orderId: 'ORD-103',
+    needsReadBack: true,
+    source: 'spoken',
+  });
+
+  assert.deepStrictEqual(parseOrderId('Where is my order one zero three?'), {
+    orderId: 'ORD-103',
+    needsReadBack: true,
+    source: 'spoken',
+  });
+
+  assert.deepStrictEqual(parseOrderId('ऑर्डर एक शून्य तीन'), {
+    orderId: 'ORD-103',
+    needsReadBack: true,
+    source: 'spoken',
+  });
+
+  assert.deepStrictEqual(parseOrderId('ऑर्डर १०३'), {
+    orderId: 'ORD-103',
+    needsReadBack: true,
+    source: 'spoken',
+  });
+
+  assert.deepStrictEqual(parseOrderId('Order nine nine nine'), {
+    orderId: 'ORD-999',
+    needsReadBack: true,
+    source: 'spoken',
+  });
+
+  assert.strictEqual(parseOrderId('What is your shipping policy?').orderId, null);
+});
+
+test('parsePhoneLast4 handles English words, double digits, Hindi words, and साथ homophone', () => {
+  assert.deepStrictEqual(parsePhoneLast4('1177'), {
+    digits: '1177',
+    needsReadBack: false,
+    usedHomophoneCorrection: false,
+  });
+
+  assert.deepStrictEqual(parsePhoneLast4('one one seven seven'), {
+    digits: '1177',
+    needsReadBack: true,
+    usedHomophoneCorrection: false,
+  });
+
+  // Task 1.5 real Chrome output: "double one seven seven" collapsed to "double 177"
+  assert.deepStrictEqual(parsePhoneLast4('digits double 177'), {
+    digits: '1177',
+    needsReadBack: true,
+    usedHomophoneCorrection: false,
+  });
+
+  // Task 1.5 real Hindi Chrome output: "सात सात" transcribed as "साथ साथ"
+  assert.deepStrictEqual(parsePhoneLast4('फोन एक एक साथ साथ'), {
+    digits: '1177',
+    needsReadBack: true,
+    usedHomophoneCorrection: true,
+  });
+
+  assert.deepStrictEqual(parsePhoneLast4('४३२१'), {
+    digits: '4321',
+    needsReadBack: false,
+    usedHomophoneCorrection: false,
+  });
+
+  assert.strictEqual(parsePhoneLast4('only 12').digits, null);
+});
+
+test('extractCustomerOrderIds and extractCustomerPhoneLast4s combine half-given details across turns', () => {
+  const turns = ['Where is my order one zero three?', 'one one seven seven'];
+  assert.deepStrictEqual(extractCustomerOrderIds(turns), ['ORD-103']);
+  assert.deepStrictEqual(extractCustomerPhoneLast4s(turns), ['1177']);
+
+  // Order ID 103 must not be treated as a 4-digit phone suffix
+  assert.deepStrictEqual(extractCustomerPhoneLast4s(['Check ORD-103']), []);
+});

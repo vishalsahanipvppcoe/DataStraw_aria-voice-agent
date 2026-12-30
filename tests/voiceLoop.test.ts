@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   BROWSER_CHAT_TIMEOUT_MS,
+  FIXED_ERROR_SPEECH,
   RecognitionSupervisor,
   UTTERANCE_MAX_WAIT_MS,
   UTTERANCE_SETTLE_MS,
@@ -312,6 +313,8 @@ test('After a failed /api/chat reply, call remains active and resumes Listening 
   let currentStatus: string = 'Idle';
   let lastError: string | null = null;
   let turnCount = 0;
+  const spokenTexts: string[] = [];
+  const seenSessionTokens: Array<string | undefined> = [];
 
   const supervisor = new RecognitionSupervisor({
     createRecognition: (h) => ({
@@ -336,14 +339,17 @@ test('After a failed /api/chat reply, call remains active and resumes Listening 
       rate: 1.0,
       warning: null,
       driver: {
-        speakChunk: (_text, handlers) => {
+        speakChunk: (text, handlers) => {
+          spokenTexts.push(text);
           handlers.onStart();
           handlers.onEnd();
         },
         cancel: () => undefined,
       },
     }),
-    fetchImpl: async () => {
+    fetchImpl: async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { sessionToken?: string };
+      seenSessionTokens.push(body.sessionToken);
       turnCount += 1;
       if (turnCount === 1) {
         return Response.json(
@@ -357,6 +363,7 @@ test('After a failed /api/chat reply, call remains active and resumes Listening 
         model: 'gemini-3.1-flash-lite',
         fallbackUsed: false,
         serverLatencyMs: 320,
+        sessionToken: 'signed-token-turn-2',
       });
     },
     onStatusChange: (status) => {
@@ -374,21 +381,25 @@ test('After a failed /api/chat reply, call remains active and resumes Listening 
   await new Promise((r) => setTimeout(r, 20));
   assert.strictEqual(currentStatus, 'Listening');
 
-  // Turn 1 fails -> call MUST stay active and resume Listening
+  // Turn 1 fails -> speaks FIXED_ERROR_SPEECH, stays active, and resumes Listening
   await controller.handleFinalTranscript('What brand?', 100);
   assert.match(lastError ?? '', /couldn't reach/i);
+  assert.ok(spokenTexts.join(' ').includes(FIXED_ERROR_SPEECH));
   await new Promise((r) => setTimeout(r, 20));
   assert.strictEqual(controller.isActive(), true);
   assert.strictEqual(supervisor.isPausedForTts(), false);
   assert.strictEqual(currentStatus, 'Listening');
 
-  // Turn 2 succeeds after recovery
+  // Turn 2 succeeds and saves sessionToken; End Call discards it
   await controller.handleFinalTranscript('What brand?', 200);
   assert.strictEqual(lastError, null);
+  assert.strictEqual(controller.getSessionToken(), 'signed-token-turn-2');
   await new Promise((r) => setTimeout(r, 20));
   assert.strictEqual(controller.isActive(), true);
   assert.strictEqual(currentStatus, 'Listening');
   controller.endSession();
+  assert.strictEqual(controller.getSessionToken(), null);
+  assert.strictEqual(seenSessionTokens[0], undefined);
 });
 
 test('Utterance settle buffer combines paused chunks, ignores duplicate noise, and honors maxWaitMs', async () => {
@@ -450,7 +461,7 @@ test('Restart during settle wait preserves buffered words and triggers no duplic
 
   const supervisor = new RecognitionSupervisor({
     restartDelayMs: 5,
-    settleMs: 50,
+    settleMs: 120,
     maxWaitMs: 500,
     createRecognition: (h) => {
       launchCount += 1;
@@ -476,7 +487,7 @@ test('Restart during settle wait preserves buffered words and triggers no duplic
 
   // Remaining words arrive on restarted instance
   latestHandlers!.onFinalTranscript('brand are you supporting');
-  await new Promise((r) => setTimeout(r, 65));
+  await new Promise((r) => setTimeout(r, 150));
 
   assert.deepStrictEqual(flushed, ['What skincare brand are you supporting']);
   supervisor.stopAll();

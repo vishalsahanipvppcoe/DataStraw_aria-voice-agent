@@ -3,6 +3,9 @@ import { decideAutoRestart, mapSpeechError, splitIntoSentences } from '../speech
 export const FIXED_GREETING_TEXT =
   "Hello! I'm Aria from Aura Skincare support. How can I help you today?";
 
+export const FIXED_ERROR_SPEECH =
+  'Sorry, I hit a connection issue. Please say that again.';
+
 export const BROWSER_CHAT_TIMEOUT_MS = 10500;
 export const MAX_CLIENT_HISTORY_TURNS = 10;
 export const POST_TTS_RESUME_DELAY_MS = 300;
@@ -21,6 +24,10 @@ export interface ChatApiSuccess {
   model: string;
   fallbackUsed: boolean;
   serverLatencyMs: number;
+  modelCalls?: number;
+  toolsUsed?: string[];
+  verifiedOrderId?: string | null;
+  sessionToken?: string | null;
 }
 
 export interface ChatApiFailure {
@@ -47,6 +54,8 @@ export function capConversationHistory(
 export async function requestChatReply(params: {
   message: string;
   history: readonly ChatTurnPayload[];
+  callSessionId?: string;
+  sessionToken?: string | null;
   signal?: AbortSignal;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
@@ -79,6 +88,8 @@ export async function requestChatReply(params: {
       body: JSON.stringify({
         message: params.message,
         history: capConversationHistory(params.history, MAX_CLIENT_HISTORY_TURNS),
+        ...(params.callSessionId ? { callSessionId: params.callSessionId } : {}),
+        ...(params.sessionToken ? { sessionToken: params.sessionToken } : {}),
       }),
       signal: timeoutController.signal,
     });
@@ -100,6 +111,13 @@ export async function requestChatReply(params: {
         model: typeof data.model === 'string' ? data.model : 'unknown',
         fallbackUsed: data.fallbackUsed === true,
         serverLatencyMs: typeof data.serverLatencyMs === 'number' ? data.serverLatencyMs : 0,
+        modelCalls: typeof data.modelCalls === 'number' ? data.modelCalls : 1,
+        toolsUsed: Array.isArray(data.toolsUsed)
+          ? data.toolsUsed.filter((t): t is string => typeof t === 'string')
+          : [],
+        verifiedOrderId:
+          typeof data.verifiedOrderId === 'string' ? data.verifiedOrderId : null,
+        sessionToken: typeof data.sessionToken === 'string' ? data.sessionToken : null,
       };
     }
 
@@ -639,6 +657,11 @@ export interface VoiceConversationCallbacks {
     model: string;
     serverLatencyMs: number;
     totalLatencyMs: number;
+    modelCalls?: number;
+  }) => void;
+  onSessionMetaChange?: (meta: {
+    verifiedOrderId: string | null;
+    toolsUsed: string[];
   }) => void;
 }
 
@@ -657,6 +680,10 @@ export class VoiceConversationController {
   private activeTts: { cancel: () => void } | null = null;
   private resumeTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
   private processingTurn = false;
+  private callSessionId = '';
+  private sessionToken: string | null = null;
+  private verifiedOrderId: string | null = null;
+  private toolsUsedInCall: string[] = [];
 
   constructor(cb: VoiceConversationCallbacks) {
     this.cb = cb;
@@ -664,6 +691,10 @@ export class VoiceConversationController {
 
   isActive(): boolean {
     return this.active;
+  }
+
+  getSessionToken(): string | null {
+    return this.sessionToken;
   }
 
   startSession() {
@@ -674,9 +705,16 @@ export class VoiceConversationController {
     this.history = [];
     this.messages = [];
     this.processingTurn = false;
+    this.callSessionId =
+      globalThis.crypto?.randomUUID?.() ??
+      `call-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    this.sessionToken = null;
+    this.verifiedOrderId = null;
+    this.toolsUsedInCall = [];
     this.cb.onError(null);
     this.cb.onWarning(null);
     this.cb.onMessagesChange([]);
+    this.cb.onSessionMetaChange?.({ verifiedOrderId: null, toolsUsed: [] });
 
     this.addMessage('aria', FIXED_GREETING_TEXT);
     this.history.push({ role: 'model', text: FIXED_GREETING_TEXT });
@@ -714,6 +752,8 @@ export class VoiceConversationController {
     const outcome = await requestChatReply({
       message: trimmed,
       history: recentHistory,
+      callSessionId: this.callSessionId,
+      sessionToken: this.sessionToken,
       signal: abortController.signal,
       timeoutMs: this.cb.chatTimeoutMs,
       fetchImpl: this.cb.fetchImpl,
@@ -732,10 +772,27 @@ export class VoiceConversationController {
       this.processingTurn = false;
       if (!outcome.cancelled) {
         this.cb.onError(outcome.error);
+        this.speakReply(myGen, FIXED_ERROR_SPEECH, null, null);
+        return;
       }
       this.scheduleResume(myGen);
       return;
     }
+
+    if (outcome.sessionToken) {
+      this.sessionToken = outcome.sessionToken;
+    }
+    if (outcome.verifiedOrderId !== undefined) {
+      this.verifiedOrderId = outcome.verifiedOrderId;
+    }
+    if (outcome.toolsUsed && outcome.toolsUsed.length > 0) {
+      const mergedTools = new Set([...this.toolsUsedInCall, ...outcome.toolsUsed]);
+      this.toolsUsedInCall = [...mergedTools];
+    }
+    this.cb.onSessionMetaChange?.({
+      verifiedOrderId: this.verifiedOrderId,
+      toolsUsed: this.toolsUsedInCall,
+    });
 
     this.history = capConversationHistory(
       [
@@ -749,6 +806,7 @@ export class VoiceConversationController {
     this.speakReply(myGen, outcome.reply, lastWordsAt, {
       model: outcome.model,
       serverLatencyMs: outcome.serverLatencyMs,
+      modelCalls: outcome.modelCalls,
     });
   }
 
@@ -756,6 +814,11 @@ export class VoiceConversationController {
     this.active = false;
     this.generation += 1;
     this.processingTurn = false;
+    this.sessionToken = null;
+    this.callSessionId = '';
+    this.verifiedOrderId = null;
+    this.toolsUsedInCall = [];
+    this.cb.onSessionMetaChange?.({ verifiedOrderId: null, toolsUsed: [] });
 
     if (this.resumeTimer !== null) {
       globalThis.clearTimeout(this.resumeTimer);
@@ -805,7 +868,7 @@ export class VoiceConversationController {
     myGen: number,
     text: string,
     lastWordsAt: number | null,
-    serverMeta: { model: string; serverLatencyMs: number } | null,
+    serverMeta: { model: string; serverLatencyMs: number; modelCalls?: number } | null,
   ) {
     if (!this.active || this.generation !== myGen) {
       this.processingTurn = false;
@@ -855,6 +918,7 @@ export class VoiceConversationController {
             model: serverMeta.model,
             serverLatencyMs: serverMeta.serverLatencyMs,
             totalLatencyMs,
+            modelCalls: serverMeta.modelCalls,
           });
         }
       },

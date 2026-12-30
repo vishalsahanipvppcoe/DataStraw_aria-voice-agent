@@ -1,4 +1,4 @@
-import { MAX_REQUEST_BYTES, handleChatRequest } from './_lib/chat.mjs';
+import { MAX_REQUEST_BYTES, handleChatRequest } from './_lib/chatHandler.ts';
 
 export async function POST(request: Request): Promise<Response> {
   let rawText = '';

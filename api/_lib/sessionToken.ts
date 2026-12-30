@@ -1,0 +1,94 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
+
+export const SESSION_TTL_MS = 15 * 60 * 1000; // 15 minutes per call
+
+export interface SessionState {
+  callSessionId: string;
+  verifiedOrderId: string | null; // Strictly one verified order at a time
+  failedAttempts: number;
+  exp: number;
+}
+
+/**
+ * Derives a dedicated HMAC signing key from GEMINI_API_KEY using domain separation,
+ * so the raw API key is never used directly as the HMAC key.
+ */
+export function deriveSessionSigningKey(apiKey: string): Buffer {
+  return createHmac('sha256', apiKey)
+    .update('aura-skincare-aria-session-token-key-v1')
+    .digest();
+}
+
+export function signSessionToken(
+  state: Omit<SessionState, 'exp'>,
+  apiKey: string,
+  nowMs: number = Date.now(),
+  ttlMs: number = SESSION_TTL_MS,
+): string {
+  const payload: SessionState = {
+    callSessionId: state.callSessionId,
+    verifiedOrderId: state.verifiedOrderId,
+    failedAttempts: Math.max(0, Math.floor(state.failedAttempts)),
+    exp: nowMs + ttlMs,
+  };
+  const encodedPayload = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const key = deriveSessionSigningKey(apiKey);
+  const sig = createHmac('sha256', key).update(encodedPayload).digest('base64url');
+  return `${encodedPayload}.${sig}`;
+}
+
+export function verifySessionToken(
+  token: string | null | undefined,
+  expectedCallSessionId: string,
+  apiKey: string,
+  nowMs: number = Date.now(),
+): SessionState | null {
+  if (!token || typeof token !== 'string') {
+    return null;
+  }
+  const parts = token.split('.');
+  if (parts.length !== 2) {
+    return null;
+  }
+  const [encodedPayload, sig] = parts;
+  if (!encodedPayload || !sig) {
+    return null;
+  }
+
+  const key = deriveSessionSigningKey(apiKey);
+  const expectedSig = createHmac('sha256', key).update(encodedPayload).digest('base64url');
+  const sigBuf = Buffer.from(sig, 'utf8');
+  const expectedBuf = Buffer.from(expectedSig, 'utf8');
+  if (sigBuf.length !== expectedBuf.length || !timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(encodedPayload, 'base64url').toString('utf8'));
+  } catch {
+    return null;
+  }
+
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return null;
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (
+    typeof obj.callSessionId !== 'string' ||
+    obj.callSessionId !== expectedCallSessionId ||
+    typeof obj.exp !== 'number' ||
+    nowMs > obj.exp ||
+    typeof obj.failedAttempts !== 'number' ||
+    (obj.verifiedOrderId !== null && typeof obj.verifiedOrderId !== 'string')
+  ) {
+    return null;
+  }
+
+  return {
+    callSessionId: obj.callSessionId,
+    verifiedOrderId: obj.verifiedOrderId,
+    failedAttempts: Math.max(0, Math.floor(obj.failedAttempts)),
+    exp: obj.exp,
+  };
+}
