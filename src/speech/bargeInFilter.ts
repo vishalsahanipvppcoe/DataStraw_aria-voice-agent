@@ -1,14 +1,15 @@
 /**
  * Transcript-level barge-in and post-speech tail-echo filtering for Chrome Web Speech API.
  *
- * Core idea: strip words Aria is currently saying from what the microphone heard,
- * then treat any stop word or 3+ remaining fresh words as an intentional interruption.
+ * Core idea: strip Aria's echoed phrases/leading echo using stem-normalized matching first,
+ * then treat explicit interruption cues or >= 3 substantive residual words (with noise guards)
+ * as an intentional interruption while preserving all following customer words.
  */
 
 export const POST_TTS_ECHO_WINDOW_MS = 900;
 export const POST_TTS_ECHO_OVERLAP_RATIO = 0.7;
 
-const BARGE_IN_STOP_WORDS = new Set([
+const STOP_WORDS = new Set([
   'stop',
   'wait',
   'ruko',
@@ -18,38 +19,141 @@ const BARGE_IN_STOP_WORDS = new Set([
   'बस',
 ]);
 
+const EXPLICIT_TWO_WORD_PHRASES = new Set([
+  'please\0stop',
+  'wait\0now',
+  'hold\0on',
+  'excuse\0me',
+]);
+
+const HESITATION_NOISE_WORDS = new Set([
+  'uh',
+  'um',
+  'ah',
+  'eh',
+  'oh',
+  'hmm',
+  'hm',
+  'mm',
+  'er',
+  'a',
+]);
+
 export function tokenizeBargeInWords(text: string): string[] {
   return text.toLowerCase().replace(/<[^>]*>/g, ' ').match(/[\p{L}\p{M}\p{N}]+/gu) ?? [];
 }
 
 /**
- * Removes words present in Aria's current full reply (`reply`) from `heard`,
- * returning the interrupting customer phrase starting at the first fresh word,
- * or `null` if heard speech is only echo/noise.
+ * Normalizes common English word endings so inflected echo forms like
+ * "stopped" vs "stop" and "orders" vs "order" compare reliably.
  */
-export function interruption(heard: string, reply: string): string | null {
-  const stop = BARGE_IN_STOP_WORDS;
-  const words = (s: string): string[] =>
-    s.toLowerCase().replace(/<[^>]*>/g, ' ').match(/[\p{L}\p{M}\p{N}]+/gu) ?? [];
-  const said = new Set(words(reply));
-  const all = words(heard);
-  const fresh = all.filter((w) => !said.has(w));
-  const hit = fresh.some((w) => stop.has(w)) || fresh.length >= 3;
-  return hit ? all.slice(all.findIndex((w) => !said.has(w))).join(' ') : null;
-}
-
-function normalizeTailStem(word: string): string {
-  if (word.length <= 4) {
+export function normalizeEchoStem(word: string): string {
+  if (word.length <= 3) {
     return word;
   }
-  return word
+  const stemmed = word
     .replace(/([bcdfgjklmnpqrstvwxz])\1(?:ed|ing)$/u, '$1')
-    .replace(/(?:ed|ing|es|s)$/u, '');
+    .replace(/(?:ed|ing|es)$/u, '');
+  if (stemmed.length >= 4 && !/(?:ss|is|us|as)$/u.test(stemmed)) {
+    return stemmed.replace(/s$/u, '');
+  }
+  return stemmed;
+}
+
+function findEchoMask(heardTokens: readonly string[], ariaTokens: readonly string[]): boolean[] {
+  const mask = heardTokens.map(() => false);
+  if (heardTokens.length === 0 || ariaTokens.length === 0) {
+    return mask;
+  }
+
+  const heardStems = heardTokens.map(normalizeEchoStem);
+  const ariaStems = ariaTokens.map(normalizeEchoStem);
+  const ariaStemSet = new Set(ariaStems);
+  const ariaBigrams = new Set<string>();
+  for (let i = 0; i < ariaStems.length - 1; i += 1) {
+    ariaBigrams.add(`${ariaStems[i]}\0${ariaStems[i + 1]}`);
+  }
+
+  // Mark contiguous 2+ word sequences spoken by Aria anywhere in the transcript.
+  for (let i = 0; i < heardStems.length - 1; i += 1) {
+    if (ariaBigrams.has(`${heardStems[i]}\0${heardStems[i + 1]}`)) {
+      mask[i] = true;
+      mask[i + 1] = true;
+    }
+  }
+
+  // Mark leading single echoed tokens before the customer's first fresh word.
+  for (let i = 0; i < heardStems.length; i += 1) {
+    if (ariaStemSet.has(heardStems[i])) {
+      mask[i] = true;
+    } else {
+      break;
+    }
+  }
+
+  return mask;
+}
+
+function hasExplicitTwoWordCue(tokens: readonly string[]): boolean {
+  for (let i = 0; i < tokens.length - 1; i += 1) {
+    if (EXPLICIT_TWO_WORD_PHRASES.has(`${tokens[i]}\0${tokens[i + 1]}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Removes Aria's echoed words from `heard` while Aria is speaking (`reply` = full
+ * current reply), returning the residual customer words in original order or `null`.
+ */
+export function interruption(heard: string, reply: string): string | null {
+  const all = tokenizeBargeInWords(heard);
+  if (all.length === 0) {
+    return null;
+  }
+
+  const ariaTokens = tokenizeBargeInWords(reply);
+  const echoMask = findEchoMask(all, ariaTokens);
+
+  const firstFreshIdx = all.findIndex((_w, idx) => !echoMask[idx]);
+  if (firstFreshIdx === -1) {
+    return null;
+  }
+
+  // Collect residual customer words in order while dropping echoed phrases/leading echo.
+  const residual: string[] = [];
+  for (let i = 0; i < all.length; i += 1) {
+    if (!echoMask[i]) {
+      residual.push(all[i]);
+    }
+  }
+
+  if (residual.length === 0) {
+    return null;
+  }
+
+  const hasCue =
+    residual.some((w) => STOP_WORDS.has(w)) || hasExplicitTwoWordCue(residual);
+  if (hasCue) {
+    return residual.join(' ');
+  }
+
+  // Noise & false-positive safeguard for non-cue speech: ignore filler noise and require >= 3 substantive words.
+  const substantive = residual.filter(
+    (w) => !HESITATION_NOISE_WORDS.has(w) && w !== 'hello' && w !== 'aria',
+  );
+  const nonSpaceChars = substantive.join('').length;
+  if (substantive.length >= 3 && nonSpaceChars >= 10) {
+    return residual.join(' ');
+  }
+
+  return null;
 }
 
 /**
  * Short post-speech echo guard after Aria finishes speaking normally.
- * Drops multi-word trailing echo fragments of Aria's just-finished reply
+ * Drops multi-word trailing echo fragments (including inflected forms & tags like </S>)
  * while never dropping "yes", "no", or digits.
  */
 export function isPostTtsTailEcho(
@@ -69,11 +173,11 @@ export function isPostTtsTailEcho(
     return false;
   }
   const ariaSet = new Set(ariaTokens);
-  const ariaStems = new Set(ariaTokens.map(normalizeTailStem));
+  const ariaStems = new Set(ariaTokens.map(normalizeEchoStem));
 
   let matchedCount = 0;
   for (const token of tokens) {
-    if (ariaSet.has(token) || ariaStems.has(normalizeTailStem(token))) {
+    if (ariaSet.has(token) || ariaStems.has(normalizeEchoStem(token))) {
       matchedCount += 1;
     }
   }

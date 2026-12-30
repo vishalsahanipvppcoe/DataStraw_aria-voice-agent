@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   interruption,
   isPostTtsTailEcho,
+  normalizeEchoStem,
   tokenizeBargeInWords,
 } from '../src/speech/bargeInFilter.ts';
 import {
@@ -11,38 +12,63 @@ import {
   type RecognitionInstanceLike,
 } from '../src/call/voiceLoop.ts';
 
-test('interruption strips Aria words first and triggers on stop words or 3+ fresh words', () => {
+test('interruption returns actual residual words (stripping mixed echo) and normalizes English endings', () => {
   const reply =
     'Standard delivery for our Aura Skincare orders typically takes three to five business days.';
 
-  // Pure echo and short non-stop noise return null
+  // Pure echo and short non-cue fragments return null
   assert.strictEqual(interruption('standard delivery for aura skincare', reply), null);
   assert.strictEqual(interruption('uh hmm', reply), null);
   assert.strictEqual(interruption('hello', "Hello! I'm Aria from Aura Skincare support."), null);
   assert.strictEqual(interruption('aria', "Hello! I'm Aria from Aura Skincare support."), null);
 
-  // Stop words interrupt in 1 word (even if prefixed by Aria's echoed words)
-  assert.strictEqual(interruption('stop', reply), 'stop');
-  assert.strictEqual(interruption('three to five business days Stop', reply), 'stop');
-  assert.strictEqual(interruption('Ruko', reply), 'ruko');
-  assert.strictEqual(interruption('रुको!', reply), 'रुको');
-  assert.strictEqual(interruption('रुकिए', reply), 'रुकिए');
-  assert.strictEqual(interruption('बस', reply), 'बस');
-
-  // Cue word literally spoken by Aria is stripped unless customer adds new stop/fresh words
-  assert.strictEqual(interruption('please wait a second', 'Please wait a second while I check.'), null);
-
-  // 3+ fresh words interrupt cleanly and return from the first fresh word onwards
+  // Inflected forms like stopped ~ stop & orders ~ order are normalized for echo comparison
+  assert.strictEqual(normalizeEchoStem('stopped'), normalizeEchoStem('stop'));
+  assert.strictEqual(normalizeEchoStem('orders'), normalizeEchoStem('order'));
   assert.strictEqual(
-    interruption('business days Wait, what is the shipping charge?', reply),
+    interruption('And I just stopped right there </S>', 'I am listening and I can stop right there.'),
+    null,
+  );
+
+  // Mixed Aria echo AFTER an interruption word is stripped (not kept via all.slice)
+  assert.strictEqual(
+    interruption('three to five Wait, check business days ORD-101', reply),
+    'wait check ord 101',
+  );
+
+  // Genuine customer words following an interruption cue are preserved in order
+  assert.strictEqual(
+    interruption('three to five business days Wait, what is the shipping charge?', reply),
     'wait what is the shipping charge',
   );
+
+  // Explicit 1-word and 2-word interruption phrases & Hindi cues
+  for (const [heard, expected] of [
+    ['stop', 'stop'],
+    ['wait', 'wait'],
+    ['please stop', 'please stop'],
+    ['wait now', 'wait now'],
+    ['hold on', 'hold on'],
+    ['Ruko', 'ruko'],
+    ['रुको!', 'रुको'],
+    ['रुकिए', 'रुकिए'],
+    ['बस', 'बस'],
+  ] as const) {
+    assert.strictEqual(interruption(heard, reply), expected, `Expected "${heard}" to interrupt`);
+  }
+
+  // Noise & filler safeguard prevents 3+ non-substantive words from triggering false barge-in
+  assert.strictEqual(interruption('uh um eh', reply), null);
+  assert.strictEqual(interruption('hello aria uh hmm', reply), null);
+  assert.strictEqual(interruption('a b c', reply), null);
+
+  // Genuine multi-word interruption with 3+ substantive fresh words works cleanly
   assert.strictEqual(
     interruption('three to five please cancel order 103', reply),
     'please cancel order 103',
   );
 
-  // Tag artifacts like </S> are stripped before counting words
+  // Tag artifacts like </S> are stripped
   assert.deepStrictEqual(tokenizeBargeInWords('And I just stopped </S>'), [
     'and',
     'i',
@@ -60,7 +86,6 @@ test('isPostTtsTailEcho drops garbled tail echo with </S> while never dropping y
   assert.strictEqual(isPostTtsTailEcho('1177', justSpoken), false);
   assert.strictEqual(isPostTtsTailEcho('order 103', justSpoken), false);
 
-  // Garbled Chrome speaker tail from live test (18:46:45)
   assert.strictEqual(isPostTtsTailEcho('And I just stopped right there </S>', justSpoken), true);
   assert.strictEqual(isPostTtsTailEcho('please how would you', justSpoken), true);
 });
@@ -197,7 +222,7 @@ test('RecognitionSupervisor ignores stale events from superseded recognition ins
       capturedHandlers.push(h);
       return {
         start: () => h.onStart(),
-        stop: () => undefined, // simulate delayed async onend on old instance
+        stop: () => undefined,
         abort: () => undefined,
       };
     },
@@ -210,7 +235,6 @@ test('RecognitionSupervisor ignores stale events from superseded recognition ins
   supervisor.startCallListening();
   assert.strictEqual(capturedHandlers.length, 1);
 
-  // Switch language creates a second instance while old instance has not emitted onEnd yet
   supervisor.switchRecognitionLanguage();
   assert.strictEqual(capturedHandlers.length, 2);
   assert.strictEqual(supervisor.isRecognitionRunning(), true);
