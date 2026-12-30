@@ -7,6 +7,11 @@ import {
   mapSpeechError,
   splitIntoSentences,
 } from '../src/speech/speechUtils.ts';
+import {
+  findPreferredFemaleDiagnosticVoice,
+  resolveDiagnosticsVoiceSelection,
+  selectFemaleVoiceForText,
+} from '../src/speech/voiceSelector.ts';
 
 test('detectSpeechCapabilities reports missing and present browser APIs', () => {
   const missing = detectSpeechCapabilities({});
@@ -95,4 +100,62 @@ test('decideAutoRestart caps consecutive restarts and stops on fatal errors or u
     consecutiveRestarts: 5,
   });
   assert.strictEqual(capped.shouldRestart, false);
+});
+
+test('diagnostics default voice prefers Microsoft Heera and skips Ravi and male voices', () => {
+  const windowsChromeVoices = [
+    { name: 'Microsoft David - English (United States)', lang: 'en-US', localService: true },
+    { name: 'Microsoft Ravi - English (India)', lang: 'en-IN', localService: true },
+    { name: 'Microsoft Heera - English (India)', lang: 'en-IN', localService: true },
+    { name: 'Microsoft Zira - English (United States)', lang: 'en-US', localService: true },
+    { name: 'Google हिन्दी', lang: 'hi-IN', localService: false },
+  ];
+
+  const pickedWithHeera = findPreferredFemaleDiagnosticVoice(windowsChromeVoices);
+  assert.strictEqual(pickedWithHeera?.name, 'Microsoft Heera - English (India)');
+
+  const withoutHeera = windowsChromeVoices.filter((v) => !v.name.includes('Heera'));
+  const pickedFallback = findPreferredFemaleDiagnosticVoice(withoutHeera);
+  assert.strictEqual(pickedFallback?.name, 'Microsoft Zira - English (United States)');
+
+  const callEnglish = selectFemaleVoiceForText('Hello there', windowsChromeVoices, '', 'Auto-detect');
+  assert.strictEqual(callEnglish.voice?.name, 'Microsoft Heera - English (India)');
+
+  const callHindi = selectFemaleVoiceForText('नमस्ते', windowsChromeVoices, '', 'Hindi');
+  assert.strictEqual(callHindi.voice?.name, 'Google हिन्दी');
+
+  const callHinglish = selectFemaleVoiceForText('Mera order check karo', windowsChromeVoices, '', 'Hinglish');
+  assert.strictEqual(callHinglish.voice?.name, 'Google हिन्दी');
+});
+
+test('diagnostics preserves manual voice across voiceschanged while upgrading auto selection', () => {
+  const initialBatch = [
+    { name: 'Microsoft Ravi - English (India)', lang: 'en-IN', localService: true },
+    { name: 'Microsoft Zira - English (United States)', lang: 'en-US', localService: true },
+  ];
+  const fullBatch = [
+    ...initialBatch,
+    { name: 'Microsoft Heera - English (India)', lang: 'en-IN', localService: true },
+  ];
+
+  const autoFirst = resolveDiagnosticsVoiceSelection({
+    voices: initialBatch,
+    currentVoiceName: '',
+    isManualSelection: false,
+  });
+  assert.strictEqual(autoFirst, 'Microsoft Zira - English (United States)');
+
+  const autoUpgraded = resolveDiagnosticsVoiceSelection({
+    voices: fullBatch,
+    currentVoiceName: autoFirst,
+    isManualSelection: false,
+  });
+  assert.strictEqual(autoUpgraded, 'Microsoft Heera - English (India)');
+
+  const manualPreserved = resolveDiagnosticsVoiceSelection({
+    voices: fullBatch,
+    currentVoiceName: 'Microsoft Zira - English (United States)',
+    isManualSelection: true,
+  });
+  assert.strictEqual(manualPreserved, 'Microsoft Zira - English (United States)');
 });

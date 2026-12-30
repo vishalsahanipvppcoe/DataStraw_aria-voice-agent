@@ -56,6 +56,12 @@ function isExplicitMaleName(name: string): boolean {
   return /\bmale\b/i.test(name);
 }
 
+export function isKnownMaleVoiceName(name: string): boolean {
+  return /\b(?:male|ravi|david|mark|george|hemant|prabhat|rishi|daniel|alex|fred|paul|tom)\b/i.test(
+    name,
+  );
+}
+
 function matchesVoiceName(voiceName: string, allowedName: string): boolean {
   if (isExplicitMaleName(voiceName)) {
     return false;
@@ -242,4 +248,66 @@ export function selectFemaleVoiceForText<T extends VoiceOptionLike>(
     warning:
       'No approved female voice is available on this browser. Voice playback skipped instead of using an unknown voice.',
   };
+}
+
+/**
+ * Selects the default female voice for Speech Diagnostics using the same
+ * Microsoft Heera / approved female English voice preference as Aria Call,
+ * never selecting known male voices (e.g. Microsoft Ravi or Microsoft David)
+ * when any female or non-male voice is available.
+ */
+export function findPreferredFemaleDiagnosticVoice<T extends VoiceOptionLike>(
+  voices: readonly T[],
+): T | null {
+  if (voices.length === 0) {
+    return null;
+  }
+
+  const approvedEnglish = findDefaultEnglishVoice(voices);
+  if (approvedEnglish) {
+    return approvedEnglish;
+  }
+
+  const approvedHindi = findPreferredHindiVoice(voices);
+  if (approvedHindi) {
+    return approvedHindi;
+  }
+
+  const nonMaleEnIn = voices.find(
+    (v) => v.lang.toLowerCase().startsWith('en-in') && !isKnownMaleVoiceName(v.name),
+  );
+  if (nonMaleEnIn) {
+    return nonMaleEnIn;
+  }
+
+  const nonMaleEn = voices.find(
+    (v) => v.lang.toLowerCase().startsWith('en') && !isKnownMaleVoiceName(v.name),
+  );
+  if (nonMaleEn) {
+    return nonMaleEn;
+  }
+
+  const anyNonMale = voices.find((v) => !isKnownMaleVoiceName(v.name));
+  return anyNonMale ?? voices[0] ?? null;
+}
+
+/**
+ * Resolves the selected voice name across asynchronous `voiceschanged` events:
+ * keeps the user's manual selection whenever still present in `voices`, and
+ * otherwise picks the preferred female default (upgrading cleanly if Heera
+ * arrives on a later async `voiceschanged` batch).
+ */
+export function resolveDiagnosticsVoiceSelection<T extends VoiceOptionLike>(params: {
+  voices: readonly T[];
+  currentVoiceName: string;
+  isManualSelection: boolean;
+}): string {
+  const { voices, currentVoiceName, isManualSelection } = params;
+  if (voices.length === 0) {
+    return currentVoiceName;
+  }
+  if (isManualSelection && currentVoiceName && voices.some((v) => v.name === currentVoiceName)) {
+    return currentVoiceName;
+  }
+  return findPreferredFemaleDiagnosticVoice(voices)?.name ?? '';
 }

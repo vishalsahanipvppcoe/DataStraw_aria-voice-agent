@@ -11,6 +11,7 @@ import {
   splitIntoSentences,
   type VoiceSummary,
 } from '../speech/speechUtils.ts';
+import { resolveDiagnosticsVoiceSelection } from '../speech/voiceSelector.ts';
 
 interface TranscriptEntry {
   id: number;
@@ -96,6 +97,7 @@ export function SpeechDiagnostics() {
   const [rmsLevel, setRmsLevel] = useState(0);
   const [peakRms, setPeakRms] = useState(0);
 
+  const isManualVoiceSelectionRef = useRef(false);
   const nextIdRef = useRef(1);
   const isSpeakingRef = useRef(false);
   const bargeInEnabledRef = useRef(bargeInEnabled);
@@ -138,16 +140,13 @@ export function SpeechDiagnostics() {
       const list = window.speechSynthesis.getVoices();
       setVoices(list);
       if (list.length > 0) {
-        setSelectedVoiceName((current) => {
-          if (current && list.some((v) => v.name === current)) {
-            return current;
-          }
-          const preferred =
-            list.find((v) => v.lang.toLowerCase().startsWith('en-in')) ??
-            list.find((v) => v.lang.toLowerCase().startsWith('en')) ??
-            list[0];
-          return preferred?.name ?? '';
-        });
+        setSelectedVoiceName((current) =>
+          resolveDiagnosticsVoiceSelection({
+            voices: list,
+            currentVoiceName: current,
+            isManualSelection: isManualVoiceSelectionRef.current,
+          }),
+        );
       }
     };
 
@@ -578,7 +577,10 @@ export function SpeechDiagnostics() {
             {categorizedVoices.hindi.length} hi-IN)
             <select
               value={selectedVoiceName}
-              onChange={(e) => setSelectedVoiceName(e.target.value)}
+              onChange={(e) => {
+                isManualVoiceSelectionRef.current = true;
+                setSelectedVoiceName(e.target.value);
+              }}
             >
               {voices.map((v) => (
                 <option key={`${v.name}-${v.lang}`} value={v.name}>
