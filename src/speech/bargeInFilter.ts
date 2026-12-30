@@ -27,14 +27,26 @@ const PURE_STOP_WORDS = new Set([
   'रुको',
 ]);
 
+function isStopToken(word: string): boolean {
+  return STOP_WORDS.has(word) || STOP_WORDS.has(normalizeEchoStem(word));
+}
+
+function isPureStopToken(word: string): boolean {
+  return PURE_STOP_WORDS.has(word) || PURE_STOP_WORDS.has(normalizeEchoStem(word));
+}
+
 /**
  * Returns true when an utterance is composed strictly of stop words
- * ("stop", "wait", "ruko", "बस", "रुको", including repeats), so TTS
- * cancels and Listening resumes without calling Gemini or generating a reply.
+ * ("stop", "stopped", "please stop", "wait", "ruko", "बस", "रुको", including repeats),
+ * so TTS cancels and Listening resumes without calling Gemini or generating a reply.
  */
 export function isPureStopCommand(text: string): boolean {
   const tokens = tokenizeBargeInWords(text);
-  return tokens.length > 0 && tokens.every((w) => PURE_STOP_WORDS.has(w));
+  return (
+    tokens.length > 0 &&
+    tokens.some(isPureStopToken) &&
+    tokens.every((w) => isPureStopToken(w) || w === 'please')
+  );
 }
 
 const EXPLICIT_TWO_WORD_PHRASES = new Set([
@@ -152,7 +164,7 @@ export function interruption(heard: string, reply: string): string | null {
   }
 
   const hasCue =
-    residual.some((w) => STOP_WORDS.has(w)) || hasExplicitTwoWordCue(residual);
+    residual.some(isStopToken) || hasExplicitTwoWordCue(residual);
   if (hasCue) {
     return residual.join(' ');
   }
@@ -166,6 +178,33 @@ export function interruption(heard: string, reply: string): string | null {
     return residual.join(' ');
   }
 
+  return null;
+}
+
+/**
+ * Evaluates top-1 transcript first while Aria is speaking; only checks alternatives
+ * 2 and 3 (strictly during TTS playback) for explicit pure-stop matches so Chrome
+ * misrecognitions like top-1 "top" + alt-2 "stop" still interrupt cleanly without
+ * ever letting alternatives affect normal turns, verification, or confirmations.
+ */
+export function matchSpeakingInterruption(
+  topTranscript: string,
+  alternatives: readonly string[] | undefined,
+  reply: string,
+): string | null {
+  const primaryMatch = interruption(topTranscript, reply);
+  if (primaryMatch !== null) {
+    return primaryMatch;
+  }
+  if (!alternatives || alternatives.length === 0) {
+    return null;
+  }
+  for (const alt of alternatives.slice(0, 2)) {
+    const altCut = interruption(alt, reply);
+    if (altCut !== null && isPureStopCommand(altCut)) {
+      return altCut;
+    }
+  }
   return null;
 }
 

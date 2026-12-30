@@ -155,7 +155,7 @@ export function CallPanel({
         rec.lang = activeSttLangRef.current;
         rec.continuous = true;
         rec.interimResults = true;
-        rec.maxAlternatives = 1;
+        rec.maxAlternatives = 3;
 
         rec.onstart = () => handlers.onStart();
         rec.onspeechend = () => handlers.onSpeechEnd();
@@ -163,24 +163,39 @@ export function CallPanel({
         rec.onresult = (event) => {
           const interimChunks: string[] = [];
           const newFinalChunks: string[] = [];
+          const interimAlternatives: string[] = [];
+          const finalAlternatives: string[] = [];
+
           for (let i = 0; i < event.results.length; i++) {
             const result = event.results[i];
-            const alt = result?.[0];
-            if (!result || !alt) {
+            const primary = result?.[0];
+            if (!result || !primary) {
               continue;
             }
             if (result.isFinal) {
               if (i >= event.resultIndex) {
-                newFinalChunks.push(alt.transcript);
+                newFinalChunks.push(primary.transcript);
+                for (let altIdx = 1; altIdx < Math.min(result.length, 3); altIdx += 1) {
+                  const alt = result[altIdx];
+                  if (alt?.transcript) {
+                    finalAlternatives.push(alt.transcript);
+                  }
+                }
               }
             } else {
-              interimChunks.push(alt.transcript);
+              interimChunks.push(primary.transcript);
+              for (let altIdx = 1; altIdx < Math.min(result.length, 3); altIdx += 1) {
+                const alt = result[altIdx];
+                if (alt?.transcript) {
+                  interimAlternatives.push(alt.transcript);
+                }
+              }
             }
           }
-          if (newFinalChunks.length > 0) {
-            handlers.onFinalTranscript(newFinalChunks.join(' '));
+          if (newFinalChunks.length > 0 || finalAlternatives.length > 0) {
+            handlers.onFinalTranscript(newFinalChunks.join(' '), finalAlternatives);
           }
-          handlers.onInterimTranscript(interimChunks.join(' ').trim());
+          handlers.onInterimTranscript(interimChunks.join(' ').trim(), interimAlternatives);
         };
         rec.onerror = (event) => handlers.onError(event.error);
         rec.onend = () => handlers.onEnd();

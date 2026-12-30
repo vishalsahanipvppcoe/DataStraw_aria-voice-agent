@@ -3,7 +3,9 @@ import {
   interruption,
   isPostTtsTailEcho,
   isPureStopCommand,
+  matchSpeakingInterruption,
   POST_TTS_ECHO_WINDOW_MS,
+  tokenizeBargeInWords,
 } from '../speech/bargeInFilter.ts';
 import type { HumanHandoffRecord } from '../../shared/orderTools.ts';
 import {
@@ -397,8 +399,8 @@ export interface RecognitionSupervisorCallbacks {
   createRecognition: (handlers: {
     onStart: () => void;
     onSpeechEnd: () => void;
-    onFinalTranscript: (transcript: string) => void;
-    onInterimTranscript: (transcript: string) => void;
+    onFinalTranscript: (transcript: string, alternatives?: readonly string[]) => void;
+    onInterimTranscript: (transcript: string, alternatives?: readonly string[]) => void;
     onError: (errorCode: string) => void;
     onEnd: () => void;
   }) => RecognitionInstanceLike | null;
@@ -434,6 +436,7 @@ export class RecognitionSupervisor {
   private bargeInSeedText = '';
   private postTtsEchoGuardText = '';
   private postTtsEchoUntilMs = 0;
+  private stopArtifactWindowUntilMs = 0;
   private bargeInHandler: ((transcript: string) => void) | null = null;
   private speechActivityHandler: (() => void) | null = null;
   private instance: RecognitionInstanceLike | null = null;
@@ -490,6 +493,7 @@ export class RecognitionSupervisor {
     this.bargeInSeedText = '';
     this.postTtsEchoGuardText = '';
     this.postTtsEchoUntilMs = 0;
+    this.stopArtifactWindowUntilMs = 0;
     this.consecutiveRestarts = 0;
     this.lastErrorCode = null;
     this.clearUtteranceBuffer();
@@ -533,6 +537,7 @@ export class RecognitionSupervisor {
     this.bargeInSeedText = '';
     this.postTtsEchoGuardText = '';
     this.postTtsEchoUntilMs = 0;
+    this.stopArtifactWindowUntilMs = 0;
     this.lastErrorCode = null;
     this.clearRestartTimer();
     this.clearUtteranceBuffer();
@@ -571,6 +576,7 @@ export class RecognitionSupervisor {
     this.bargeInSeedText = '';
     this.postTtsEchoGuardText = '';
     this.postTtsEchoUntilMs = 0;
+    this.stopArtifactWindowUntilMs = 0;
     this.clearRestartTimer();
     this.clearUtteranceBuffer();
     const current = this.instance;
@@ -630,6 +636,7 @@ export class RecognitionSupervisor {
     this.bargeInSeedText = '';
     this.postTtsEchoGuardText = '';
     this.postTtsEchoUntilMs = 0;
+    this.stopArtifactWindowUntilMs = 0;
     this.clearRestartTimer();
     this.clearUtteranceBuffer();
     const current = this.instance;
@@ -749,22 +756,21 @@ export class RecognitionSupervisor {
         }
         this.callbacks.onSpeechEnd?.();
       },
-      onInterimTranscript: (transcript) => {
+      onInterimTranscript: (transcript, alternatives) => {
         if (this.instance !== created || !this.callActive || this.pausedForTts || this.thinking) {
           return;
         }
         const trimmed = transcript.trim();
         let displayText = transcript;
         if (this.speakingForBargeIn) {
-          if (!trimmed) {
-            return;
-          }
-          const cutText = interruption(trimmed, this.activeAriaUtterance);
+          const cutText = matchSpeakingInterruption(trimmed, alternatives, this.activeAriaUtterance);
           if (cutText === null) {
             return;
           }
+          const matchedViaAlt = interruption(trimmed, this.activeAriaUtterance) === null;
           this.bargeInSourceReply = this.activeAriaUtterance;
-          this.bargeInSeedText = cutText;
+          this.bargeInSeedText = matchedViaAlt ? '' : cutText;
+          this.stopArtifactWindowUntilMs = matchedViaAlt ? this.now() + 1200 : 0;
           this.speakingForBargeIn = false;
           this.activeAriaUtterance = '';
           this.postTtsEchoGuardText = '';
@@ -792,39 +798,56 @@ export class RecognitionSupervisor {
         }
         this.callbacks.onInterimTranscript(displayText);
       },
-      onFinalTranscript: (transcript) => {
+      onFinalTranscript: (transcript, alternatives) => {
         if (this.instance !== created || !this.callActive || this.pausedForTts || this.thinking) {
           return;
         }
         const trimmed = transcript.trim();
-        if (!trimmed) {
+        if (!trimmed && !(this.speakingForBargeIn && alternatives?.length)) {
           return;
         }
         let finalSegment = trimmed;
         if (this.speakingForBargeIn) {
-          const cutText = interruption(trimmed, this.activeAriaUtterance);
+          const cutText = matchSpeakingInterruption(trimmed, alternatives, this.activeAriaUtterance);
           if (cutText === null) {
             return;
           }
+          const matchedViaAlt = interruption(trimmed, this.activeAriaUtterance) === null;
           this.bargeInSourceReply = '';
           this.bargeInSeedText = '';
+          this.stopArtifactWindowUntilMs = matchedViaAlt ? this.now() + 1200 : 0;
           this.speakingForBargeIn = false;
           this.activeAriaUtterance = '';
           this.postTtsEchoGuardText = '';
           this.postTtsEchoUntilMs = 0;
           finalSegment = cutText;
           (this.bargeInHandler ?? this.callbacks.onBargeIn)?.(cutText);
-        } else if (this.bargeInSourceReply) {
-          const stripped = interruption(trimmed, this.bargeInSourceReply);
-          finalSegment = stripped ?? trimmed;
-          this.bargeInSourceReply = '';
-          this.bargeInSeedText = '';
-        } else if (this.now() <= this.postTtsEchoUntilMs) {
-          if (isPostTtsTailEcho(trimmed, this.postTtsEchoGuardText)) {
-            return;
+        } else {
+          if (this.bargeInSourceReply) {
+            const stripped = interruption(trimmed, this.bargeInSourceReply);
+            finalSegment = stripped ?? trimmed;
+            this.bargeInSourceReply = '';
+            this.bargeInSeedText = '';
           }
-          this.postTtsEchoUntilMs = 0;
-          this.postTtsEchoGuardText = '';
+          if (this.now() <= this.stopArtifactWindowUntilMs) {
+            // Drop residual 1-word top-1 garbled artifact (e.g. "top") when an alternative matched
+            // a stop word during Speaking, while keeping digits, yes/no/haan, or multi-word speech.
+            const residualTokens = tokenizeBargeInWords(finalSegment);
+            const isLoneArtifact =
+              residualTokens.length <= 1 &&
+              !/\d/.test(finalSegment) &&
+              !['yes', 'no', 'haan'].includes(residualTokens[0] ?? '');
+            if (isPureStopCommand(finalSegment) || isLoneArtifact) {
+              return;
+            }
+            this.stopArtifactWindowUntilMs = 0;
+          } else if (this.now() <= this.postTtsEchoUntilMs) {
+            if (isPostTtsTailEcho(trimmed, this.postTtsEchoGuardText)) {
+              return;
+            }
+            this.postTtsEchoUntilMs = 0;
+            this.postTtsEchoGuardText = '';
+          }
         }
 
         const t = this.now();

@@ -4,6 +4,7 @@ import {
   interruption,
   isPostTtsTailEcho,
   isPureStopCommand,
+  matchSpeakingInterruption,
   normalizeEchoStem,
   tokenizeBargeInWords,
 } from '../src/speech/bargeInFilter.ts';
@@ -377,5 +378,110 @@ test('Stop-only utterances cancel TTS and return to Listening with no Gemini cal
   await controller.handleFinalTranscript('yes', 300);
   assert.strictEqual(fetchCount, 2);
   assert.strictEqual(postedBodies[1].sessionToken, 'pending-cancel-token-103');
+  controller.endSession();
+});
+
+test('Stop detection matches stopped & please stop, rejects top & stock, and restricts alternatives 2-3 to Aria Speaking only', async () => {
+  const reply = 'Standard delivery for Aura Skincare takes three to five business days.';
+
+  // 1. "stopped" and "please stop" cancel cleanly; "top" and "stock" do NOT
+  assert.strictEqual(interruption('stopped', reply), 'stopped');
+  assert.strictEqual(interruption('please stop', reply), 'please stop');
+  assert.strictEqual(isPureStopCommand('stopped'), true);
+  assert.strictEqual(isPureStopCommand('please stop'), true);
+
+  assert.strictEqual(interruption('top', reply), null);
+  assert.strictEqual(interruption('stock', reply), null);
+  assert.strictEqual(isPureStopCommand('top'), false);
+  assert.strictEqual(isPureStopCommand('stock'), false);
+
+  // Alternatives only match stop commands while speaking (never general non-stop alt text)
+  assert.strictEqual(matchSpeakingInterruption('top', ['stop'], reply), 'stop');
+  assert.strictEqual(matchSpeakingInterruption('please top', ['please stop'], reply), 'please stop');
+  assert.strictEqual(
+    matchSpeakingInterruption('top', ['check my order 103'], reply),
+    null,
+  );
+
+  // 2. End-to-end: alt[1] "stop" cancels while Speaking with top-1 "top" artifact dropped;
+  // during normal Listening, alt[1] is NEVER used for turns or verification digits
+  let latestHandlers: {
+    onStart: () => void;
+    onFinalTranscript: (transcript: string, alts?: readonly string[]) => void;
+    onInterimTranscript: (transcript: string, alts?: readonly string[]) => void;
+  } | null = null;
+  let ttsCancelCount = 0;
+  const postedMessages: string[] = [];
+
+  const supervisor = new RecognitionSupervisor({
+    restartDelayMs: 5,
+    settleMs: 12,
+    createRecognition: (h) => {
+      latestHandlers = h;
+      return { start: () => h.onStart(), stop: () => h.onEnd(), abort: () => undefined };
+    },
+    onListeningChange: () => undefined,
+    onFinalTranscript: (t, ts) => {
+      void controller.handleFinalTranscript(t, ts);
+    },
+    onInterimTranscript: () => undefined,
+    onMicStatus: () => undefined,
+  });
+
+  const controller = new VoiceConversationController({
+    supervisor,
+    resumeDelayMs: 5,
+    getTtsDriverForText: () => ({
+      rate: 1.1,
+      warning: null,
+      driver: {
+        speakChunk: (txt, h) => {
+          h.onStart();
+          if (txt.includes('Hello!')) {
+            h.onEnd();
+          }
+        },
+        cancel: () => {
+          ttsCancelCount += 1;
+        },
+      },
+    }),
+    fetchImpl: async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { message: string };
+      postedMessages.push(body.message);
+      return Response.json({
+        ok: true,
+        reply: 'Shipping is free above 499 rupees.',
+        model: 'gemini-3.1-flash-lite',
+        fallbackUsed: false,
+        serverLatencyMs: 25,
+      });
+    },
+    onStatusChange: () => undefined,
+    onMessagesChange: () => undefined,
+    onError: () => undefined,
+    onWarning: () => undefined,
+    onLatencyUpdate: () => undefined,
+  });
+
+  controller.startSession();
+  await new Promise((r) => setTimeout(r, 15));
+  await controller.handleFinalTranscript('Delivery policy?', 100);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(supervisor.isSpeakingForBargeIn(), true);
+
+  // While Speaking: alt[0]="top" ignored on its own, alt[1]="stop" cancels TTS & drops trailing "top"
+  latestHandlers!.onInterimTranscript('top', ['stop']);
+  assert.strictEqual(ttsCancelCount, 1);
+  assert.strictEqual(supervisor.isSpeakingForBargeIn(), false);
+  latestHandlers!.onFinalTranscript('top', ['stop']);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.strictEqual(postedMessages.length, 1);
+
+  // While Listening (not Speaking): alternatives are completely ignored; only top-1 is used
+  latestHandlers!.onFinalTranscript('1177', ['ORD-999']);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.strictEqual(postedMessages.length, 2);
+  assert.strictEqual(postedMessages[1], '1177');
   controller.endSession();
 });
