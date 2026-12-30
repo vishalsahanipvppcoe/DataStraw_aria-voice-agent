@@ -122,6 +122,7 @@ test('Relative delivery times stay dynamic when loaded days later without freezi
   const ord106Later = loadedLater.orders.find((o) => o.orderId === 'ORD-106')!;
 
   assert.strictEqual(ord103Later.status, 'Cancelled');
+  assert.strictEqual(ord103Later.deliveryEstimate, 'Cancelled');
   assert.strictEqual(ord106Later.deliveredAtMs, fiveDaysLater - 1 * DAY_MS);
   assert.strictEqual(ord106Later.deliveryEstimate, 'Delivered yesterday');
   assert.strictEqual(isDamageReportEligible(ord106Later, fiveDaysLater), true);

@@ -184,6 +184,8 @@ export function getEffectiveServerOrder(
     return {
       ...seedOrder,
       status: 'Cancelled',
+      deliveryEstimate: 'Cancelled',
+      notes: 'Order cancelled.',
     };
   }
   return seedOrder;
@@ -329,4 +331,154 @@ export function containsUnauthorizedCancelledClaim(
     return false;
   }
   return /\bcancell?ed\b|(?:रद्द|कैंसल)\s*(?:कर\s*दिया|हो\s*गया|है)/i.test(reply);
+}
+
+export type HandoffReasonCode =
+  | 'DAMAGED_PRODUCT'
+  | 'DAMAGED_PAST_48H'
+  | 'CUSTOMER_REQUESTED_HUMAN'
+  | 'RETURN_FOLLOWUP'
+  | 'OUT_OF_POLICY';
+
+export interface HumanHandoffRecord {
+  handedOffAt: string;
+  reasonCode: HandoffReasonCode;
+  reasonLabel: string;
+  verified: boolean;
+  customerName: string;
+  orderId: string | null;
+  summary: string;
+}
+
+export interface TransferToHumanResult {
+  ok: true;
+  handoff: HumanHandoffRecord;
+  reply: string;
+}
+
+const REASON_LABELS: Record<HandoffReasonCode, string> = {
+  DAMAGED_PRODUCT: 'Damaged product report (within 48 hours)',
+  DAMAGED_PAST_48H: 'Damaged product report (past 48-hour window)',
+  CUSTOMER_REQUESTED_HUMAN: 'Customer requested a human agent',
+  RETURN_FOLLOWUP: 'Return eligibility follow-up',
+  OUT_OF_POLICY: 'Question outside standard policy',
+};
+
+function normalizeHandoffReasonCode(raw: string): HandoffReasonCode {
+  const upper = raw.trim().toUpperCase();
+  if (upper === 'DAMAGED_PRODUCT') return 'DAMAGED_PRODUCT';
+  if (upper === 'DAMAGED_PAST_48H') return 'DAMAGED_PAST_48H';
+  if (upper === 'RETURN_FOLLOWUP') return 'RETURN_FOLLOWUP';
+  if (upper === 'OUT_OF_POLICY') return 'OUT_OF_POLICY';
+  return 'CUSTOMER_REQUESTED_HUMAN';
+}
+
+/**
+ * Builds a structured, deterministic handoff record solely from server-verified order facts
+ * and fixed reason codes (never trusting free-form model text).
+ * Unverified callers always receive "Unverified caller" with zero customer or order details.
+ */
+export function executeTransferToHuman(params: {
+  verifiedOrderId: string | null;
+  rawReasonCode: string;
+  cancelledOrderIds?: readonly string[];
+  nowMs?: number;
+}): TransferToHumanResult {
+  const nowMs = params.nowMs ?? Date.now();
+  let reasonCode = normalizeHandoffReasonCode(params.rawReasonCode);
+
+  const verifiedOrder = params.verifiedOrderId
+    ? getEffectiveServerOrder(params.verifiedOrderId, params.cancelledOrderIds, nowMs)
+    : null;
+
+  if (
+    verifiedOrder &&
+    (reasonCode === 'DAMAGED_PRODUCT' || reasonCode === 'DAMAGED_PAST_48H')
+  ) {
+    reasonCode = isDamageReportEligible(verifiedOrder, nowMs)
+      ? 'DAMAGED_PRODUCT'
+      : 'DAMAGED_PAST_48H';
+  }
+
+  const reasonLabel = REASON_LABELS[reasonCode];
+  const handedOffAt = new Date(nowMs).toISOString();
+
+  if (!verifiedOrder) {
+    const unverifiedSummaries: Record<HandoffReasonCode, string> = {
+      DAMAGED_PRODUCT:
+        'Unverified caller reported a damaged product; order ID and phone verification still required.',
+      DAMAGED_PAST_48H:
+        'Unverified caller reported a damaged product; order ID and phone verification still required.',
+      RETURN_FOLLOWUP:
+        'Unverified caller asked for return assistance; order ID and phone verification still required.',
+      OUT_OF_POLICY:
+        'Unverified caller raised a question outside standard Aura Skincare policies.',
+      CUSTOMER_REQUESTED_HUMAN:
+        'Unverified caller asked to speak directly with a human support agent.',
+    };
+
+    const reply =
+      reasonCode === 'DAMAGED_PRODUCT'
+        ? "I'm connecting you to a human support agent now. If it's within 48 hours of delivery, please keep photos ready and have your order ID handy."
+        : "I'm connecting you to a human support agent now and sharing your request so you don't need to repeat yourself.";
+
+    return {
+      ok: true,
+      handoff: {
+        handedOffAt,
+        reasonCode,
+        reasonLabel,
+        verified: false,
+        customerName: 'Unverified caller',
+        orderId: null,
+        summary: unverifiedSummaries[reasonCode],
+      },
+      reply,
+    };
+  }
+
+  let summary: string;
+  let reply: string;
+
+  switch (reasonCode) {
+    case 'DAMAGED_PRODUCT':
+      summary = `${verifiedOrder.customerName} reported a damaged item on verified order ${verifiedOrder.orderId} (${verifiedOrder.item}, ${verifiedOrder.deliveryEstimate}) within the 48-hour window. Photos required for replacement.`;
+      reply =
+        "Since your delivery is within the 48-hour window, please keep photos ready for a replacement. I'm connecting you to a human support agent now and sharing your summary so you won't need to repeat yourself.";
+      break;
+    case 'DAMAGED_PAST_48H':
+      summary = `${verifiedOrder.customerName} reported a damaged item on verified order ${verifiedOrder.orderId} (${verifiedOrder.item}, ${verifiedOrder.deliveryEstimate}), past the 48-hour damage window. Escalated for manual review; no replacement promised.`;
+      reply =
+        "Our damaged-item replacement policy requires reporting within 48 hours of delivery, so I cannot promise a replacement. I'm connecting you to a human support agent now to review your case without making you repeat yourself.";
+      break;
+    case 'RETURN_FOLLOWUP':
+      summary = `${verifiedOrder.customerName} requested return assistance for verified order ${verifiedOrder.orderId} (${verifiedOrder.item}, ${verifiedOrder.deliveryEstimate}).`;
+      reply =
+        "I'm connecting you to a human support agent now with your verified order details so they can assist with the next steps without you repeating yourself.";
+      break;
+    case 'OUT_OF_POLICY':
+      summary = `${verifiedOrder.customerName} asked a question beyond standard policy on verified order ${verifiedOrder.orderId} (${verifiedOrder.item}, status: ${verifiedOrder.status}).`;
+      reply =
+        "I'm connecting you to a human support agent now and sharing your summary so you won't need to repeat yourself.";
+      break;
+    default:
+      summary = `${verifiedOrder.customerName} asked to speak with a human agent regarding verified order ${verifiedOrder.orderId} (${verifiedOrder.item}, status: ${verifiedOrder.status}).`;
+      reply =
+        "I'm connecting you to a human support agent now and sharing your verified order summary so you won't need to repeat yourself.";
+      break;
+  }
+
+  return {
+    ok: true,
+    handoff: {
+      handedOffAt,
+      reasonCode,
+      reasonLabel,
+      verified: true,
+      customerName: verifiedOrder.customerName,
+      orderId: verifiedOrder.orderId,
+      summary,
+    },
+    reply,
+  };
 }

@@ -575,3 +575,83 @@ test('Aria cannot say "cancelled" without cancel_order succeeding, and ORD-101 r
     assert.match(ord101Cancel.body.reply, /refuse .*at your door/i);
   }
 });
+
+test('transfer_to_human works without verification showing Unverified caller and uses server facts when verified', async () => {
+  const unverifiedTransfer = await handleChatRequest({
+    rawBody: {
+      message: 'Let me speak with a human agent right now',
+      history: [],
+      callSessionId: 'call-unverified-human',
+    },
+    apiKey: 'test-key',
+    fetchImpl: async () =>
+      Response.json({
+        candidates: [
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    name: 'transfer_to_human',
+                    args: { reason_code: 'CUSTOMER_REQUESTED_HUMAN' },
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      }),
+  });
+  assert.strictEqual(unverifiedTransfer.httpStatus, 200);
+  assert.strictEqual(unverifiedTransfer.body.ok, true);
+  if (unverifiedTransfer.body.ok) {
+    assert.strictEqual(unverifiedTransfer.body.modelCalls, 1);
+    assert.deepStrictEqual(unverifiedTransfer.body.toolsUsed, ['transfer_to_human']);
+    assert.strictEqual(unverifiedTransfer.body.handoff?.verified, false);
+    assert.strictEqual(unverifiedTransfer.body.handoff?.customerName, 'Unverified caller');
+    assert.strictEqual(unverifiedTransfer.body.handoff?.orderId, null);
+  }
+
+  // Verified ORD-106 damaged within 48h produces server-fact summary
+  const ord106Token = signSessionToken(
+    { callSessionId: 'call-106', verifiedOrderId: 'ORD-106', failedAttempts: 0 },
+    'test-key',
+    Date.now(),
+  );
+  const verifiedTransfer = await handleChatRequest({
+    rawBody: {
+      message: 'My glass toner bottle arrived broken',
+      history: [],
+      callSessionId: 'call-106',
+      sessionToken: ord106Token,
+    },
+    apiKey: 'test-key',
+    fetchImpl: async () =>
+      Response.json({
+        candidates: [
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    name: 'transfer_to_human',
+                    args: { reason_code: 'DAMAGED_PRODUCT' },
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      }),
+  });
+  assert.strictEqual(verifiedTransfer.httpStatus, 200);
+  if (verifiedTransfer.body.ok) {
+    assert.strictEqual(verifiedTransfer.body.handoff?.verified, true);
+    assert.strictEqual(verifiedTransfer.body.handoff?.customerName, 'Imran Khan');
+    assert.strictEqual(verifiedTransfer.body.handoff?.orderId, 'ORD-106');
+    assert.strictEqual(verifiedTransfer.body.handoff?.reasonCode, 'DAMAGED_PRODUCT');
+    assert.match(verifiedTransfer.body.handoff?.summary ?? '', /ORD-106/);
+  }
+});

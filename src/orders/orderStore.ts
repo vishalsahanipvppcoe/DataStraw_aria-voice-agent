@@ -126,7 +126,12 @@ export function loadDemoOrders(
 
   const merged = seed.map((order) => {
     const override = mutations.statusOverrides[order.orderId];
-    return override ? { ...order, status: override } : order;
+    if (!override) {
+      return order;
+    }
+    return override === 'Cancelled'
+      ? { ...order, status: override, deliveryEstimate: 'Cancelled', notes: 'Order cancelled.' }
+      : { ...order, status: override };
   });
 
   return { orders: merged, storageWarning: null };
@@ -143,9 +148,14 @@ export function saveDemoOrderStatus(
 ): SaveOrdersResult {
   const current = loadDemoOrders(storage, nowMs);
   const normalizedId = orderId.trim().toUpperCase();
-  const nextOrders = current.orders.map((order) =>
-    order.orderId === normalizedId ? { ...order, status } : order,
-  );
+  const nextOrders = current.orders.map((order) => {
+    if (order.orderId !== normalizedId) {
+      return order;
+    }
+    return status === 'Cancelled'
+      ? { ...order, status, deliveryEstimate: 'Cancelled', notes: 'Order cancelled.' }
+      : { ...order, status };
+  });
 
   const store = getBrowserStorage(storage);
   if (!store) {

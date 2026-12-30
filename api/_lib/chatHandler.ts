@@ -9,7 +9,9 @@ import {
   containsUnauthorizedCancelledClaim,
   executeCancelOrder,
   executeGetOrderDetails,
+  executeTransferToHuman,
   getEffectiveServerOrder,
+  type HumanHandoffRecord,
 } from '../../shared/orderTools.ts';
 import {
   signSessionToken,
@@ -56,6 +58,7 @@ export interface ChatSuccessBody {
   verifiedOrderId: string | null;
   cancelledOrderId?: string | null;
   pendingCancelOrderId?: string | null;
+  handoff?: HumanHandoffRecord | null;
   sessionToken: string;
 }
 
@@ -117,6 +120,27 @@ const ORDER_TOOLS = {
         required: ['order_id'],
       },
     },
+    {
+      name: 'transfer_to_human',
+      description:
+        'Connect the caller to a human support agent immediately when they ask for a human, report a damaged/defective product, need return follow-up, or ask a question not covered by brand policies. Works with or without order verification.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          reason_code: {
+            type: 'STRING',
+            enum: [
+              'DAMAGED_PRODUCT',
+              'CUSTOMER_REQUESTED_HUMAN',
+              'RETURN_FOLLOWUP',
+              'OUT_OF_POLICY',
+            ],
+            description: 'Fixed server reason category for the handoff.',
+          },
+        },
+        required: ['reason_code'],
+      },
+    },
   ],
 };
 
@@ -143,15 +167,16 @@ function buildSystemPrompt(
 Keep replies natural for voice: 1 to 3 short sentences, plain conversational text without markdown, bullet points, or emojis.
 Reply in the same language the customer uses (English, Hindi, or Hinglish).
 
-ORDER & CANCELLATION RULES:
-- You have ONLY get_order_details and cancel_order tools right now. Human-transfer is not connected yet.
+ORDER & TOOL RULES:
+- You have get_order_details, cancel_order, and transfer_to_human tools.
 - NEVER invent, guess, or assume any order ID, phone digits, order status, tracking number, or delivery date.
 - Before calling get_order_details, wait until the customer has given BOTH their order ID and the last 4 digits of their phone number. If either is missing, ask politely for the missing detail without guessing it.
 - If get_order_details succeeds with needsReadBack=true, briefly read back the order ID (e.g. ORD-103) while answering so the customer can confirm you heard it right.
 - If get_order_details returns verified=false, repeat the tool's message politely asking the customer to double-check both their order ID and phone digits—never reveal whether an order ID exists.
 - Whenever a verified customer asks to cancel ANY order, call cancel_order (never claim an order has been cancelled without cancel_order succeeding).
 - Only Processing orders can be cancelled. For Shipped or Out for Delivery orders (e.g. ORD-101, ORD-105), clearly explain that you can't cancel it and that the customer can refuse the package at the door when it arrives.
-- Never say an order is "cancelled" unless cancel_order actually succeeded or the order status above is already Cancelled.${verifiedContext}`;
+- Never say an order is "cancelled" unless cancel_order actually succeeded or the order status above is already Cancelled.
+- Call transfer_to_human immediately if: (a) the customer asks for a human (works even without verification!), (b) an item arrived damaged/defective (or past 48h damaged report if they want escalation), or (c) the question is outside Aura Skincare policies and needs a specialist.${verifiedContext}`;
 }
 
 export function validateChatRequest(
@@ -545,6 +570,7 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
     toolLatencyMs: number;
     toolsUsed: string[];
     cancelledOrderId?: string | null;
+    handoff?: HumanHandoffRecord | null;
   }): HandleChatResult => {
     const nextToken = signSessionToken(
       {
@@ -571,9 +597,38 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
         verifiedOrderId: sessionState.verifiedOrderId,
         cancelledOrderId: params.cancelledOrderId ?? null,
         pendingCancelOrderId: sessionState.pendingCancelOrderId,
+        handoff: params.handoff ?? null,
         sessionToken: nextToken,
       },
     };
+  };
+
+  const handleTransferToHumanStep = (params: {
+    rawReasonCode: string;
+    priorTools: string[];
+    modelCalls: number;
+    model: string;
+    fallbackUsed: boolean;
+    toolStartMs: number;
+  }): HandleChatResult => {
+    sessionState.pendingCancelOrderId = null;
+    const toolsUsed = [...new Set([...params.priorTools, 'transfer_to_human'])];
+    const handoffRes = executeTransferToHuman({
+      verifiedOrderId: sessionState.verifiedOrderId,
+      rawReasonCode: params.rawReasonCode,
+      cancelledOrderIds: mergedCancelledIds(),
+      nowMs: wallNowMs,
+    });
+    const toolLatencyMs = Math.max(0, Math.round(nowFn() - params.toolStartMs));
+    return buildSuccessResult({
+      reply: handoffRes.reply,
+      model: params.model,
+      fallbackUsed: params.fallbackUsed,
+      modelCalls: params.modelCalls,
+      toolLatencyMs,
+      toolsUsed,
+      handoff: handoffRes.handoff,
+    });
   };
 
   const handleCancelOrderStep = (params: {
@@ -759,6 +814,21 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
   const toolStartMs = nowFn();
   let toolResponsePayload: Record<string, unknown>;
 
+  if (firstTurn.result.callName === 'transfer_to_human') {
+    const rawReasonCode =
+      typeof firstTurn.result.callArgs.reason_code === 'string'
+        ? firstTurn.result.callArgs.reason_code
+        : '';
+    return handleTransferToHumanStep({
+      rawReasonCode,
+      priorTools: [],
+      modelCalls: 1,
+      model: firstTurn.model,
+      fallbackUsed: firstTurn.fallbackUsed,
+      toolStartMs,
+    });
+  }
+
   if (firstTurn.result.callName === 'cancel_order') {
     const rawOrderId =
       typeof firstTurn.result.callArgs.order_id === 'string'
@@ -883,6 +953,24 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
           : "Aria couldn't reach the AI service just now. Please try speaking again.",
       },
     };
+  }
+
+  if (
+    secondTurn.result.kind === 'functionCall' &&
+    secondTurn.result.callName === 'transfer_to_human'
+  ) {
+    const rawReasonCode =
+      typeof secondTurn.result.callArgs.reason_code === 'string'
+        ? secondTurn.result.callArgs.reason_code
+        : '';
+    return handleTransferToHumanStep({
+      rawReasonCode,
+      priorTools: toolsUsed,
+      modelCalls: 2,
+      model: secondTurn.model,
+      fallbackUsed: firstTurn.fallbackUsed || secondTurn.fallbackUsed,
+      toolStartMs: nowFn(),
+    });
   }
 
   if (

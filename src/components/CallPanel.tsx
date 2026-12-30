@@ -25,6 +25,7 @@ import {
   saveDemoOrderStatus,
 } from '../orders/orderStore.ts';
 import type { AuraOrder } from '../../shared/orders.ts';
+import type { HumanHandoffRecord } from '../../shared/orderTools.ts';
 
 function getOrderStatusBadgeClass(status: AuraOrder['status']): string {
   switch (status) {
@@ -88,7 +89,9 @@ export function CallPanel() {
   const [sessionMeta, setSessionMeta] = useState<{
     verifiedOrderId: string | null;
     toolsUsed: string[];
-  }>({ verifiedOrderId: null, toolsUsed: [] });
+    handoff: HumanHandoffRecord | null;
+  }>({ verifiedOrderId: null, toolsUsed: [], handoff: null });
+  const [handoffCard, setHandoffCard] = useState<HumanHandoffRecord | null>(null);
   const [orderState, setOrderState] = useState(() => loadDemoOrders());
 
   const controllerRef = useRef<VoiceConversationController | null>(null);
@@ -242,6 +245,9 @@ export function CallPanel() {
       },
       onSessionMetaChange: (meta) => {
         setSessionMeta(meta);
+        if (meta.handoff) {
+          setHandoffCard(meta.handoff);
+        }
       },
       getLocallyCancelledOrderIds: () =>
         loadDemoOrders().orders.filter((o) => o.status === 'Cancelled').map((o) => o.orderId),
@@ -289,6 +295,7 @@ export function CallPanel() {
     setMicWarning(null);
     setInterimText('');
     setLastLatency(null);
+    setHandoffCard(null);
 
     void coordinator
       .startCall({
@@ -332,6 +339,7 @@ export function CallPanel() {
   const handleResetDemoData = useCallback(() => {
     const reset = resetDemoOrders();
     setOrderState({ orders: reset.orders, storageWarning: reset.storageWarning });
+    setHandoffCard(null);
     controllerRef.current?.clearSessionToken();
   }, []);
 
@@ -469,6 +477,28 @@ export function CallPanel() {
           <p className="interim-box">
             <strong>Listening:</strong> {interimText}
           </p>
+        )}
+
+        {handoffCard && (
+          <div className="handoff-card">
+            <div className="handoff-header">
+              <strong>Simulated Human Handoff</strong>
+              <span className={handoffCard.verified ? 'badge ok' : 'badge warn'}>
+                {handoffCard.verified ? 'Verified Caller' : 'Unverified Caller'}
+              </span>
+            </div>
+            <p className="small">
+              <strong>Customer:</strong> {handoffCard.customerName} |{' '}
+              <strong>Order:</strong> {handoffCard.orderId ?? 'None'}
+            </p>
+            <p className="small">
+              <strong>Reason:</strong> {handoffCard.reasonLabel}{' '}
+              <span className="mono">({handoffCard.reasonCode})</span>
+            </p>
+            <p className="small">
+              <strong>Summary:</strong> {handoffCard.summary}
+            </p>
+          </div>
         )}
 
         <div className="transcript-section">

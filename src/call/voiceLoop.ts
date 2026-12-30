@@ -1,4 +1,5 @@
 import { decideAutoRestart, mapSpeechError, splitIntoSentences } from '../speech/speechUtils.ts';
+import type { HumanHandoffRecord } from '../../shared/orderTools.ts';
 
 export const FIXED_GREETING_TEXT =
   "Hello! I'm Aria from Aura Skincare support. How can I help you today?";
@@ -29,6 +30,7 @@ export interface ChatApiSuccess {
   verifiedOrderId?: string | null;
   cancelledOrderId?: string | null;
   pendingCancelOrderId?: string | null;
+  handoff?: HumanHandoffRecord | null;
   sessionToken?: string | null;
 }
 
@@ -127,6 +129,10 @@ export async function requestChatReply(params: {
           typeof data.cancelledOrderId === 'string' ? data.cancelledOrderId : null,
         pendingCancelOrderId:
           typeof data.pendingCancelOrderId === 'string' ? data.pendingCancelOrderId : null,
+        handoff:
+          data.handoff && typeof data.handoff === 'object' && !Array.isArray(data.handoff)
+            ? (data.handoff as HumanHandoffRecord)
+            : null,
         sessionToken: typeof data.sessionToken === 'string' ? data.sessionToken : null,
       };
     }
@@ -673,6 +679,7 @@ export interface VoiceConversationCallbacks {
   onSessionMetaChange?: (meta: {
     verifiedOrderId: string | null;
     toolsUsed: string[];
+    handoff: HumanHandoffRecord | null;
   }) => void;
   getLocallyCancelledOrderIds?: () => string[];
   onOrderCancelled?: (orderId: string) => void;
@@ -697,6 +704,7 @@ export class VoiceConversationController {
   private sessionToken: string | null = null;
   private verifiedOrderId: string | null = null;
   private toolsUsedInCall: string[] = [];
+  private handoff: HumanHandoffRecord | null = null;
 
   constructor(cb: VoiceConversationCallbacks) {
     this.cb = cb;
@@ -710,6 +718,10 @@ export class VoiceConversationController {
     return this.sessionToken;
   }
 
+  getHandoff(): HumanHandoffRecord | null {
+    return this.handoff;
+  }
+
   /**
    * Discards the current session token and verified-order metadata (e.g. on Reset demo data).
    */
@@ -717,7 +729,8 @@ export class VoiceConversationController {
     this.sessionToken = null;
     this.verifiedOrderId = null;
     this.toolsUsedInCall = [];
-    this.cb.onSessionMetaChange?.({ verifiedOrderId: null, toolsUsed: [] });
+    this.handoff = null;
+    this.cb.onSessionMetaChange?.({ verifiedOrderId: null, toolsUsed: [], handoff: null });
   }
 
   startSession() {
@@ -734,10 +747,11 @@ export class VoiceConversationController {
     this.sessionToken = null;
     this.verifiedOrderId = null;
     this.toolsUsedInCall = [];
+    this.handoff = null;
     this.cb.onError(null);
     this.cb.onWarning(null);
     this.cb.onMessagesChange([]);
-    this.cb.onSessionMetaChange?.({ verifiedOrderId: null, toolsUsed: [] });
+    this.cb.onSessionMetaChange?.({ verifiedOrderId: null, toolsUsed: [], handoff: null });
 
     this.addMessage('aria', FIXED_GREETING_TEXT, { kind: 'greeting' });
     this.history.push({ role: 'model', text: FIXED_GREETING_TEXT });
@@ -825,9 +839,13 @@ export class VoiceConversationController {
     if (outcome.cancelledOrderId) {
       this.cb.onOrderCancelled?.(outcome.cancelledOrderId);
     }
+    if (outcome.handoff) {
+      this.handoff = outcome.handoff;
+    }
     this.cb.onSessionMetaChange?.({
       verifiedOrderId: this.verifiedOrderId,
       toolsUsed: this.toolsUsedInCall,
+      handoff: this.handoff,
     });
 
     this.history = capConversationHistory(
@@ -854,7 +872,11 @@ export class VoiceConversationController {
     this.callSessionId = '';
     this.verifiedOrderId = null;
     this.toolsUsedInCall = [];
-    this.cb.onSessionMetaChange?.({ verifiedOrderId: null, toolsUsed: [] });
+    this.cb.onSessionMetaChange?.({
+      verifiedOrderId: null,
+      toolsUsed: [],
+      handoff: this.handoff,
+    });
 
     if (this.resumeTimer !== null) {
       globalThis.clearTimeout(this.resumeTimer);

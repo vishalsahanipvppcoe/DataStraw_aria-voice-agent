@@ -8,6 +8,7 @@ import {
   containsUnauthorizedCancelledClaim,
   executeCancelOrder,
   executeGetOrderDetails,
+  executeTransferToHuman,
   getEffectiveServerOrder,
 } from '../shared/orderTools.ts';
 
@@ -182,6 +183,7 @@ test('executeCancelOrder enforces two-step confirmation for ORD-103 and checks n
 test('getEffectiveServerOrder applies Cancelled monotonically only to Processing and unauthorized claim guard catches premature cancelled wording', () => {
   const ord103Cancelled = getEffectiveServerOrder('ORD-103', ['ORD-103'], FIXED_NOW);
   assert.strictEqual(ord103Cancelled?.status, 'Cancelled');
+  assert.strictEqual(ord103Cancelled?.deliveryEstimate, 'Cancelled');
 
   // Cannot apply Cancelled to ORD-101 (Out for Delivery) via client list
   const ord101StillOut = getEffectiveServerOrder('ORD-101', ['ORD-101'], FIXED_NOW);
@@ -208,4 +210,42 @@ test('getEffectiveServerOrder applies Cancelled monotonically only to Processing
     }),
     false,
   );
+});
+
+test('executeTransferToHuman works unverified with zero PII and builds verified summaries from server facts only', () => {
+  const unverified = executeTransferToHuman({
+    verifiedOrderId: null,
+    rawReasonCode: 'CUSTOMER_REQUESTED_HUMAN',
+    nowMs: FIXED_NOW,
+  });
+  assert.strictEqual(unverified.ok, true);
+  assert.strictEqual(unverified.handoff.verified, false);
+  assert.strictEqual(unverified.handoff.customerName, 'Unverified caller');
+  assert.strictEqual(unverified.handoff.orderId, null);
+  assert.ok(!unverified.handoff.summary.includes('ORD-'));
+  assert.ok(!unverified.handoff.summary.includes('Imran'));
+
+  // ORD-106 damaged within 48h -> mentions photos & connects
+  const damagedWithin48 = executeTransferToHuman({
+    verifiedOrderId: 'ORD-106',
+    rawReasonCode: 'DAMAGED_PRODUCT',
+    nowMs: FIXED_NOW,
+  });
+  assert.strictEqual(damagedWithin48.handoff.verified, true);
+  assert.strictEqual(damagedWithin48.handoff.reasonCode, 'DAMAGED_PRODUCT');
+  assert.strictEqual(damagedWithin48.handoff.customerName, 'Imran Khan');
+  assert.strictEqual(damagedWithin48.handoff.orderId, 'ORD-106');
+  assert.match(damagedWithin48.handoff.summary, /Imran Khan/);
+  assert.match(damagedWithin48.handoff.summary, /ORD-106/);
+  assert.match(damagedWithin48.reply, /photos/i);
+
+  // ORD-104 damaged past 48h -> upgrades reasonCode to DAMAGED_PAST_48H and promises no replacement
+  const damagedPast48 = executeTransferToHuman({
+    verifiedOrderId: 'ORD-104',
+    rawReasonCode: 'DAMAGED_PRODUCT',
+    nowMs: FIXED_NOW,
+  });
+  assert.strictEqual(damagedPast48.handoff.reasonCode, 'DAMAGED_PAST_48H');
+  assert.match(damagedPast48.reply, /48 hours/i);
+  assert.match(damagedPast48.reply, /cannot promise a replacement/i);
 });

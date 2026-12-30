@@ -841,3 +841,81 @@ test('VoiceConversationController persists cancelledOrderId, sends locallyCancel
   assert.strictEqual(controller.getSessionToken(), null);
   controller.endSession();
 });
+
+test('VoiceConversationController captures structured handoff record for call records and clears on new call', async () => {
+  let latestMetaHandoff: unknown = null;
+  const handoffPayload = {
+    handedOffAt: '2026-12-30T10:30:00.000Z',
+    reasonCode: 'CUSTOMER_REQUESTED_HUMAN',
+    reasonLabel: 'Customer requested a human agent',
+    verified: false,
+    customerName: 'Unverified caller',
+    orderId: null,
+    summary: 'Unverified caller asked to speak directly with a human support agent.',
+  };
+
+  const supervisor = new RecognitionSupervisor({
+    createRecognition: (h) => ({
+      start: () => h.onStart(),
+      stop: () => h.onEnd(),
+      abort: () => undefined,
+    }),
+    onListeningChange: () => undefined,
+    onFinalTranscript: () => undefined,
+    onInterimTranscript: () => undefined,
+    onMicStatus: () => undefined,
+  });
+
+  const controller = new VoiceConversationController({
+    supervisor,
+    resumeDelayMs: 5,
+    getTtsDriverForText: () => ({
+      rate: 1.0,
+      warning: null,
+      driver: {
+        speakChunk: (_text, handlers) => {
+          handlers.onStart();
+          handlers.onEnd();
+        },
+        cancel: () => undefined,
+      },
+    }),
+    fetchImpl: async () =>
+      Response.json({
+        ok: true,
+        reply: "I'm connecting you to a human support agent now.",
+        model: 'gemini-3.1-flash-lite',
+        fallbackUsed: false,
+        serverLatencyMs: 120,
+        modelCalls: 1,
+        toolsUsed: ['transfer_to_human'],
+        verifiedOrderId: null,
+        handoff: handoffPayload,
+        sessionToken: 'token-after-handoff',
+      }),
+    onStatusChange: () => undefined,
+    onMessagesChange: () => undefined,
+    onError: () => undefined,
+    onWarning: () => undefined,
+    onLatencyUpdate: () => undefined,
+    onSessionMetaChange: (meta) => {
+      latestMetaHandoff = meta.handoff;
+    },
+  });
+
+  controller.startSession();
+  await new Promise((r) => setTimeout(r, 15));
+
+  await controller.handleFinalTranscript('Transfer me to a human', 100);
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.deepStrictEqual(controller.getHandoff(), handoffPayload);
+  assert.deepStrictEqual(latestMetaHandoff, handoffPayload);
+
+  // Remains readable after endSession for call record saving, and clears on next startSession
+  controller.endSession();
+  assert.deepStrictEqual(controller.getHandoff(), handoffPayload);
+  controller.startSession();
+  assert.strictEqual(controller.getHandoff(), null);
+  controller.endSession();
+});
