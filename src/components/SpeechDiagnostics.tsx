@@ -11,7 +11,10 @@ import {
   splitIntoSentences,
   type VoiceSummary,
 } from '../speech/speechUtils.ts';
-import { resolveDiagnosticsVoiceSelection } from '../speech/voiceSelector.ts';
+import {
+  resolveDiagnosticsVoiceSelection,
+  selectDiagnosticsSpeechVoice,
+} from '../speech/voiceSelector.ts';
 
 interface TranscriptEntry {
   id: number;
@@ -185,6 +188,16 @@ export function SpeechDiagnostics() {
         return;
       }
 
+      const voicePlan = selectDiagnosticsSpeechVoice(text, voices, selectedVoiceName);
+      if (!voicePlan.canSpeak) {
+        setErrorBanner(voicePlan.warning);
+        appendLog(voicePlan.warning ?? 'Hindi voice unavailable.');
+        return;
+      }
+      if (voicePlan.note) {
+        appendLog(voicePlan.note);
+      }
+
       setErrorBanner(null);
       window.speechSynthesis.cancel();
       const runId = ++ttsRunIdRef.current;
@@ -195,7 +208,7 @@ export function SpeechDiagnostics() {
       setTtsStartDelayMs(null);
       setTtsTotalMs(null);
 
-      const chosenVoice = voices.find((v) => v.name === selectedVoiceName) ?? null;
+      const chosenVoice = voicePlan.voice;
       appendLog(
         `TTS start (${label}) at ${speed.toFixed(1)}x in ${sentences.length} chunk(s) using "${chosenVoice?.name ?? 'default'}"`,
       );

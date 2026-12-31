@@ -10,6 +10,7 @@ import {
 import {
   findPreferredFemaleDiagnosticVoice,
   resolveDiagnosticsVoiceSelection,
+  selectDiagnosticsSpeechVoice,
   selectFemaleVoiceForText,
 } from '../src/speech/voiceSelector.ts';
 
@@ -158,4 +159,49 @@ test('diagnostics preserves manual voice across voiceschanged while upgrading au
     isManualSelection: true,
   });
   assert.strictEqual(manualPreserved, 'Microsoft Zira - English (United States)');
+});
+
+test('diagnostics Hindi playback routes to Google हिन्दी when English voice is selected while preserving English/Hinglish', () => {
+  const chromeVoices = [
+    { name: 'Microsoft Ravi - English (India)', lang: 'en-IN', localService: true },
+    { name: 'Microsoft Heera - English (India)', lang: 'en-IN', localService: true },
+    { name: 'Google हिन्दी', lang: 'hi-IN', localService: false },
+  ];
+
+  // Even when Microsoft Heera is selected in dropdown, Devanagari Hindi routes to Google हिन्दी
+  const hindiPlan = selectDiagnosticsSpeechVoice(
+    'नमस्ते! ऑरा स्किनकेयर सपोर्ट में आपका स्वागत है।',
+    chromeVoices,
+    'Microsoft Heera - English (India)',
+  );
+  assert.strictEqual(hindiPlan.canSpeak, true);
+  assert.strictEqual(hindiPlan.voice?.name, 'Google हिन्दी');
+  assert.match(hindiPlan.note ?? '', /Google हिन्दी/);
+
+  // Manual English & Hinglish selections remain preserved for diagnostic testing
+  const englishPlan = selectDiagnosticsSpeechVoice(
+    'Hello! Welcome to Aura Skincare support.',
+    chromeVoices,
+    'Microsoft Heera - English (India)',
+  );
+  assert.strictEqual(englishPlan.canSpeak, true);
+  assert.strictEqual(englishPlan.voice?.name, 'Microsoft Heera - English (India)');
+
+  const hinglishManualGoogle = selectDiagnosticsSpeechVoice(
+    'Namaste! Order check karo.',
+    chromeVoices,
+    'Google हिन्दी',
+  );
+  assert.strictEqual(hinglishManualGoogle.canSpeak, true);
+  assert.strictEqual(hinglishManualGoogle.voice?.name, 'Google हिन्दी');
+
+  // If no Hindi voice exists on device, refuse silent Devanagari playback cleanly
+  const noHindiVoices = chromeVoices.filter((v) => v.lang !== 'hi-IN');
+  const blockedHindi = selectDiagnosticsSpeechVoice(
+    'नमस्ते!',
+    noHindiVoices,
+    'Microsoft Heera - English (India)',
+  );
+  assert.strictEqual(blockedHindi.canSpeak, false);
+  assert.match(blockedHindi.warning ?? '', /No Hindi/i);
 });

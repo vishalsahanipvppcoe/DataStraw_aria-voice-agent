@@ -1905,3 +1905,104 @@ test('CALL-0004 silent call blocks delayed speaker echo (>900ms), keeps silence 
   assert.strictEqual(postedMessages[1], 'wait what is the shipping charge');
   controller.endSession();
 });
+
+test('Confirmed Issue #1 regression: unconfirmed interim partials after check-in cannot repeat silence check-in; final speech & barge-in do reset cleanly', async () => {
+  let latestHandlers: Parameters<RecognitionSupervisorCallbacks['createRecognition']>[0] | null = null;
+  const spoken: string[] = [];
+  let autoEndCount = 0;
+
+  const supervisor = new RecognitionSupervisor({
+    restartDelayMs: 5,
+    settleMs: 10,
+    maxWaitMs: 30,
+    createRecognition: (h) => {
+      latestHandlers = h;
+      return {
+        start: () => h.onStart(),
+        stop: () => h.onEnd(),
+        abort: () => undefined,
+      };
+    },
+    onListeningChange: () => undefined,
+    onFinalTranscript: (text, speechEndAt) => {
+      void controller.handleFinalTranscript(text, speechEndAt);
+    },
+    onInterimTranscript: () => undefined,
+    onMicStatus: () => undefined,
+  });
+
+  const controller = new VoiceConversationController({
+    supervisor,
+    resumeDelayMs: 5,
+    silenceCheckInMs: 45,
+    silenceHangupMs: 45,
+    getVoiceSettings: () => ({
+      speed: 1.1,
+      tone: 'Friendly',
+      replyLength: 'Short',
+      language: 'Hinglish',
+      preferredVoiceName: '',
+      customInstructions: '',
+    }),
+    getTtsDriverForText: () => ({
+      rate: 1.1,
+      warning: null,
+      driver: {
+        speakChunk: (text, h) => {
+          spoken.push(text);
+          h.onStart();
+          h.onEnd();
+        },
+        cancel: () => undefined,
+      },
+    }),
+    fetchImpl: async () =>
+      Response.json({
+        ok: true,
+        reply: 'Theek hai, main check karti hoon.',
+        model: 'gemini-3.1-flash-lite',
+        fallbackUsed: false,
+        serverLatencyMs: 15,
+      }),
+    onStatusChange: () => undefined,
+    onMessagesChange: () => undefined,
+    onError: () => undefined,
+    onWarning: () => undefined,
+    onLatencyUpdate: () => undefined,
+    onAutoEndCall: () => {
+      autoEndCount += 1;
+      controller.endSession();
+    },
+  });
+
+  // 1. Check-in fires once, then an unconfirmed transient interim fragment arrives with no final result ->
+  //    must NOT repeat "Kya aap mujhe sun pa rahe hain?" again; proceeds once to goodbye!
+  controller.startSession();
+  await new Promise((r) => setTimeout(r, 65));
+  assert.strictEqual(spoken.filter((t) => t.includes('Kya aap mujhe sun pa rahe hain?')).length, 1);
+
+  latestHandlers!.onInterimTranscript('noise partial');
+  await new Promise((r) => setTimeout(r, 65));
+  assert.strictEqual(
+    spoken.filter((t) => t.includes('Kya aap mujhe sun pa rahe hain?')).length,
+    1,
+    'Unconfirmed interim transcript must not cause repeated check-in prompts',
+  );
+  assert.strictEqual(spoken.filter((t) => t.includes('call band kar rahi hoon')).length, 1);
+  assert.strictEqual(autoEndCount, 1);
+
+  // 2. Confirmed customer final response ("7345") after check-in DOES reset silence lifecycle cleanly!
+  spoken.length = 0;
+  autoEndCount = 0;
+  controller.startSession();
+  await new Promise((r) => setTimeout(r, 65));
+  assert.strictEqual(spoken.filter((t) => t.includes('Kya aap mujhe sun pa rahe hain?')).length, 1);
+
+  latestHandlers!.onFinalTranscript('7345');
+  await new Promise((r) => setTimeout(r, 40));
+  assert.strictEqual(autoEndCount, 0);
+  // After remaining silent again past check-in period, a fresh check-in (2nd cycle after real turn) fires
+  await new Promise((r) => setTimeout(r, 60));
+  assert.strictEqual(spoken.filter((t) => t.includes('Kya aap mujhe sun pa rahe hain?')).length, 2);
+  controller.endSession();
+});

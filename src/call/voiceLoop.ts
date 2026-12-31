@@ -487,7 +487,7 @@ export class RecognitionSupervisor {
   private postTtsEchoUntilMs = 0;
   private stopArtifactWindowUntilMs = 0;
   private bargeInHandler: ((transcript: string) => void) | null = null;
-  private speechActivityHandler: (() => void) | null = null;
+  private speechActivityHandler: ((confirmedFinal: boolean) => void) | null = null;
   private instance: RecognitionInstanceLike | null = null;
   private consecutiveRestarts = 0;
   private lastErrorCode: string | null = null;
@@ -512,7 +512,7 @@ export class RecognitionSupervisor {
     this.bargeInHandler = handler;
   }
 
-  setSpeechActivityHandler(handler: (() => void) | null) {
+  setSpeechActivityHandler(handler: ((confirmedFinal: boolean) => void) | null) {
     this.speechActivityHandler = handler;
   }
 
@@ -841,7 +841,11 @@ export class RecognitionSupervisor {
           this.lastInterimNormalized = normalizedDisplay;
           this.utteranceStartedAt ??= t;
           this.lastSpeechActivityAt = t;
-          (this.speechActivityHandler ?? this.callbacks.onSpeechActivity)?.();
+          if (this.speechActivityHandler) {
+            this.speechActivityHandler(false);
+          } else {
+            this.callbacks.onSpeechActivity?.();
+          }
           if (this.pendingFinalParts.length > 0) {
             this.scheduleSettleTimer();
           }
@@ -914,7 +918,11 @@ export class RecognitionSupervisor {
         this.consecutiveRestarts = 0;
         this.lastErrorCode = null;
         this.callbacks.onMicStatus(null, false);
-        (this.speechActivityHandler ?? this.callbacks.onSpeechActivity)?.();
+        if (this.speechActivityHandler) {
+          this.speechActivityHandler(true);
+        } else {
+          this.callbacks.onSpeechActivity?.();
+        }
 
         this.utteranceStartedAt ??= t;
         // Keep earlier changed-interim timestamp if present so we don't under-report post-speech STT delay.
@@ -1134,8 +1142,8 @@ export class VoiceConversationController {
     this.cb.supervisor.setBargeInHandler(() => {
       this.handleBargeIn();
     });
-    this.cb.supervisor.setSpeechActivityHandler(() => {
-      this.handleCustomerSpeechActivity();
+    this.cb.supervisor.setSpeechActivityHandler((confirmedFinal) => {
+      this.handleCustomerSpeechActivity(confirmedFinal);
     });
   }
 
@@ -1213,12 +1221,14 @@ export class VoiceConversationController {
     this.speakReply(myGen, wrapUpText, null, null, { endCallOnComplete: true });
   }
 
-  private handleCustomerSpeechActivity() {
+  private handleCustomerSpeechActivity(confirmedFinal = true) {
     if (!this.active || !this.voiceEnabled || this.autoEndingCall) {
       return;
     }
-    this.silenceCheckInSent = false;
-    this.endedBySilence = false;
+    if (confirmedFinal) {
+      this.silenceCheckInSent = false;
+      this.endedBySilence = false;
+    }
     if (!this.processingTurn && !this.activeTts && !this.previewing) {
       this.armSilenceTimerIfListening();
     } else {

@@ -311,3 +311,51 @@ export function resolveDiagnosticsVoiceSelection<T extends VoiceOptionLike>(para
   }
   return findPreferredFemaleDiagnosticVoice(voices)?.name ?? '';
 }
+
+export interface DiagnosticsSpeechVoicePlan<T extends VoiceOptionLike> {
+  voice: T | null;
+  canSpeak: boolean;
+  note: string | null;
+  warning: string | null;
+}
+
+/**
+ * Resolves the TTS voice for a Speech Diagnostics utterance:
+ * - Devanagari Hindi text always routes to an approved hi-* voice (e.g. Google हिन्दी)
+ *   even when an English voice is selected in the dropdown, preventing silent audio.
+ * - English / Hinglish / Long Reply preserve the user's selected voice for manual testing.
+ */
+export function selectDiagnosticsSpeechVoice<T extends VoiceOptionLike>(
+  text: string,
+  voices: readonly T[],
+  selectedVoiceName: string,
+): DiagnosticsSpeechVoicePlan<T> {
+  const selectedVoice = voices.find((v) => v.name === selectedVoiceName) ?? null;
+
+  if (containsDevanagari(text)) {
+    if (selectedVoice && selectedVoice.lang.toLowerCase().startsWith('hi')) {
+      return { voice: selectedVoice, canSpeak: true, note: null, warning: null };
+    }
+    const hindiVoice =
+      getApprovedHindiFemaleVoices(voices)[0] ??
+      voices.find((v) => v.lang.toLowerCase().startsWith('hi') && !isKnownMaleVoiceName(v.name)) ??
+      voices.find((v) => v.lang.toLowerCase().startsWith('hi')) ??
+      null;
+
+    if (hindiVoice) {
+      const note = selectedVoice
+        ? `Selected voice "${selectedVoice.name}" cannot speak Devanagari Hindi; routed to "${hindiVoice.name}".`
+        : null;
+      return { voice: hindiVoice, canSpeak: true, note, warning: null };
+    }
+    return {
+      voice: null,
+      canSpeak: false,
+      note: null,
+      warning:
+        'No Hindi (hi-IN) voice is available on this browser, so Devanagari Hindi playback was skipped instead of failing silently.',
+    };
+  }
+
+  return { voice: selectedVoice, canSpeak: true, note: null, warning: null };
+}
