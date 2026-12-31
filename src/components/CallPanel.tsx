@@ -43,6 +43,8 @@ import { CallRecordDetailCard } from './CallHistoryPanel.tsx';
 export interface CallPanelProps {
   voiceSettings: VoiceSettings;
   voices: readonly SpeechSynthesisVoice[];
+  serverProbe?: { checking: boolean; result: ParsedStatusResult | null };
+  onServerProbeUpdate?: (result: ParsedStatusResult) => void;
   onCallActiveChange?: (active: boolean) => void;
   onTurnBusyChange?: (busy: boolean) => void;
   registerPreviewRunner?: (fn: ((voice: VoiceOptionLike) => void) | null) => void;
@@ -68,6 +70,8 @@ function getOrderStatusBadgeClass(status: AuraOrder['status']): string {
 export function CallPanel({
   voiceSettings,
   voices,
+  serverProbe: controlledServerProbe,
+  onServerProbeUpdate,
   onCallActiveChange,
   onTurnBusyChange,
   registerPreviewRunner,
@@ -145,10 +149,11 @@ export function CallPanel({
     statusHealth: null,
     errorMessage: null,
   });
-  const [serverProbe, setServerProbe] = useState<{
+  const [localServerProbe, setLocalServerProbe] = useState<{
     checking: boolean;
     result: ParsedStatusResult | null;
-  }>({ checking: true, result: null });
+  }>({ checking: false, result: null });
+  const serverProbe = controlledServerProbe ?? localServerProbe;
 
   const [turnStatus, setTurnStatus] = useState<
     'Idle' | 'Listening' | 'Thinking' | 'Speaking' | 'Resuming mic'
@@ -394,22 +399,8 @@ export function CallPanel({
     };
   }, [persistActiveCallOnce]);
 
-  const runServerCheck = useCallback(async () => {
-    setServerProbe((prev) => ({ checking: true, result: prev.result }));
-    const result = await fetchStatusHealth();
-    setServerProbe({ checking: false, result });
-  }, []);
-
   useEffect(() => {
-    const statusAbort = new AbortController();
-    void fetchStatusHealth(statusAbort.signal).then((result) => {
-      if (!statusAbort.signal.aborted) {
-        setServerProbe({ checking: false, result });
-      }
-    });
-
     return () => {
-      statusAbort.abort();
       coordinator.endCall();
       controllerRef.current?.endSession();
       if ('speechSynthesis' in window) {
@@ -439,7 +430,11 @@ export function CallPanel({
         checkStatus: async (signal) => {
           const result = await fetchStatusHealth(signal);
           if (!signal.aborted) {
-            setServerProbe({ checking: false, result });
+            if (onServerProbeUpdate) {
+              onServerProbeUpdate(result);
+            } else {
+              setLocalServerProbe({ checking: false, result });
+            }
           }
           return result;
         },
@@ -482,7 +477,13 @@ export function CallPanel({
           onCallRecordsChange?.(saved.records, saved.storageWarning);
         }
       });
-  }, [coordinator, hasSpeechSupport, onCallRecordsChange, persistActiveCallOnce]);
+  }, [
+    coordinator,
+    hasSpeechSupport,
+    onCallRecordsChange,
+    onServerProbeUpdate,
+    persistActiveCallOnce,
+  ]);
 
   const handleEndCall = useCallback(() => {
     persistActiveCallOnce();
@@ -576,16 +577,10 @@ export function CallPanel({
     );
   }, [isActive, textSessionActive, turnStatus, onTurnBusyChange]);
 
-  const statusBadgeText = serverProbe.checking
-    ? 'Checking server...'
-    : serverProbe.result?.ok
-      ? `Server Ready (${serverProbe.result.status?.primaryModel ?? 'Gemini'})`
-      : 'Server Unavailable';
-
   const callStatusLabel = (() => {
     switch (snapshot.phase) {
       case 'idle':
-        return 'Ready to call';
+        return 'Ready';
       case 'checking':
         return snapshot.checkingStep ?? 'Connecting...';
       case 'active':
@@ -597,156 +592,137 @@ export function CallPanel({
     }
   })();
 
+  const callStatusToneClass = (() => {
+    if (snapshot.phase === 'error') {
+      return 'server-dot-pill fail';
+    }
+    if (snapshot.phase === 'checking' || turnStatus === 'Thinking' || turnStatus === 'Resuming mic') {
+      return 'server-dot-pill warn';
+    }
+    if (isActive || snapshot.phase === 'idle') {
+      return 'server-dot-pill ok';
+    }
+    return 'badge neutral';
+  })();
+
   return (
     <>
-      <section className="diag-card call-column" aria-label="Aria Voice Support">
-        <div className="call-header-top">
-          <h2>Aria — Aura Skincare Voice Support</h2>
-          <p className="muted">
-            Click Start Call and speak naturally. Language mic mode ({voiceSettings.language} →{' '}
-            {resolveInitialSttLang(voiceSettings.language)}) starts per call (use Mic toggle to
-            flip EN/HI mid-call); barge-in lets you interrupt Aria while filtering brief noise and
-            speaker echo.
-          </p>
-        </div>
-
-        <div className="server-status-group">
-          <span
-            className={
-              serverProbe.checking
-                ? 'badge warn'
-                : serverProbe.result?.ok
-                  ? 'badge ok'
-                  : 'badge fail'
-            }
-          >
-            {statusBadgeText}
-          </span>
-          <button
-            type="button"
-            className="btn btn-sm"
-            disabled={serverProbe.checking || isChecking || isActive}
-            onClick={() => {
-              void runServerCheck();
-            }}
-          >
-            Recheck Server
-          </button>
-        </div>
-
-        <div className="call-controls-row">
-          <button
-            type="button"
-            className="btn primary"
-            disabled={isChecking || isActive}
-            onClick={handleStartCall}
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
-              <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
-              <line x1="12" x2="12" y1="19" y2="22" />
-            </svg>
-            {isChecking ? 'Starting Call...' : 'Start Call'}
-          </button>
-          <button
-            type="button"
-            className="btn danger"
-            disabled={!isChecking && !isSessionOpen}
-            onClick={handleEndCall}
-          >
-            {isActive || isChecking ? 'End Call' : textSessionActive ? 'End Chat' : 'End Call'}
-          </button>
-          <button
-            type="button"
-            className="btn"
-            disabled={!isActive}
-            onClick={handleToggleMicLang}
-            title="Switch browser speech recognition between English/Hinglish (en-IN) and Hindi (hi-IN) mid-call"
-          >
-            Mic: {activeSttLang === 'hi-IN' ? 'Hindi (hi-IN)' : 'EN / Hinglish (en-IN)'}
-          </button>
-        </div>
-
-        <div className="call-status-bar">
-          <span>
-            <strong>Status:</strong> {callStatusLabel}
-          </span>
-          <span aria-hidden="true">•</span>
-          <span>Female voices available: {approvedFemaleVoices.length}</span>
-        </div>
-
-        {(sessionMeta.verifiedOrderId || sessionMeta.toolsUsed.length > 0) && (
-          <p className="metrics-line">
-            <strong>Verified order:</strong> {sessionMeta.verifiedOrderId ?? 'None'}
-            {' | '}
-            <strong>Tools used:</strong>{' '}
-            {sessionMeta.toolsUsed.length > 0 ? sessionMeta.toolsUsed.join(', ') : 'None'}
-          </p>
-        )}
-
-        {!hasSpeechSupport && (
-          <p className="alert fail">
-            Chrome SpeechRecognition, SpeechSynthesis, and Microphone access are required. Please
-            open this app in Google Chrome.
-          </p>
-        )}
-
-        {voices.length > 0 && approvedFemaleVoices.length === 0 && (
-          <p className="alert warn">
-            No approved female voice was found on this browser. Audio playback will be skipped
-            instead of using an unapproved voice.
-          </p>
-        )}
-
-        {serverProbe.result && !serverProbe.result.ok && snapshot.phase !== 'error' && (
-          <p className="alert fail">{serverProbe.result.error}</p>
-        )}
-
-        {snapshot.errorMessage && <p className="alert fail">{snapshot.errorMessage}</p>}
-        {chatError && <p className="alert fail">{chatError}</p>}
-        {voiceWarning && <p className="alert warn">{voiceWarning}</p>}
-        {micWarning && <p className="alert warn">{micWarning}</p>}
-
-        {interimText && (
-          <p className="interim-box">
-            <strong>Listening:</strong> {interimText}
-          </p>
-        )}
-
-        {handoffCard && (
-          <div className="handoff-card">
-            <div className="handoff-header">
-              <strong>Simulated Human Handoff</strong>
-              <span className={handoffCard.verified ? 'badge ok' : 'badge warn'}>
-                {handoffCard.verified ? 'Verified Caller' : 'Unverified Caller'}
-              </span>
-            </div>
-            <p className="small">
-              <strong>Customer:</strong> {handoffCard.customerName} |{' '}
-              <strong>Order:</strong> {handoffCard.orderId ?? 'None'}
-            </p>
-            <p className="small">
-              <strong>Reason:</strong> {handoffCard.reasonLabel}{' '}
-              <span className="mono">({handoffCard.reasonCode})</span>
-            </p>
-            <p className="small">
-              <strong>Summary:</strong> {handoffCard.summary}
-            </p>
+      <div className="call-column">
+        <section className="diag-card call-controls-card" aria-label="Aria Voice Support">
+          <div className="call-header-row">
+            <h2>Aria — Voice Support</h2>
+            <span className={callStatusToneClass} aria-live="polite">
+              <span className="status-dot" aria-hidden="true" />
+              {callStatusLabel}
+            </span>
           </div>
-        )}
+          <p className="muted small call-subtitle">
+            Start a call to speak naturally — no login or push-to-talk needed.
+          </p>
 
-        <div className="transcript-section">
-          <div className="conversation-header-row">
-            <div>
-              <span className="eyebrow">Voice and text session</span>
-              <h3>Conversation ({messages.length})</h3>
+          <div className="call-controls-row">
+            <button
+              type="button"
+              className="btn primary"
+              disabled={isChecking || isActive}
+              onClick={handleStartCall}
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+                <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                <line x1="12" x2="12" y1="19" y2="22" />
+              </svg>
+              {isChecking ? 'Starting...' : 'Start Call'}
+            </button>
+            <button
+              type="button"
+              className="btn danger"
+              disabled={!isChecking && !isSessionOpen}
+              onClick={handleEndCall}
+            >
+              {isActive || isChecking ? 'End Call' : textSessionActive ? 'End Chat' : 'End Call'}
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={!isActive}
+              onClick={handleToggleMicLang}
+              title={`Starts on ${resolveInitialSttLang(voiceSettings.language)} (${voiceSettings.language}); click to flip EN/HI mid-call`}
+            >
+              Mic: {activeSttLang === 'hi-IN' ? 'Hindi (hi-IN)' : 'EN / Hinglish (en-IN)'}
+            </button>
+          </div>
+
+          {(sessionMeta.verifiedOrderId || sessionMeta.toolsUsed.length > 0) && (
+            <p className="metrics-line">
+              <strong>Verified order:</strong> {sessionMeta.verifiedOrderId ?? 'None'}
+              {' | '}
+              <strong>Tools:</strong>{' '}
+              {sessionMeta.toolsUsed.length > 0 ? sessionMeta.toolsUsed.join(', ') : 'None'}
+            </p>
+          )}
+
+          {!hasSpeechSupport && (
+            <p className="alert fail">
+              Chrome SpeechRecognition, SpeechSynthesis, and Microphone access are required. Please
+              open this app in Google Chrome.
+            </p>
+          )}
+
+          {voices.length > 0 && approvedFemaleVoices.length === 0 && (
+            <p className="alert warn">
+              No approved female voice was found on this browser. Audio playback will be skipped
+              instead of using an unapproved voice.
+            </p>
+          )}
+
+          {serverProbe.result && !serverProbe.result.ok && snapshot.phase !== 'error' && (
+            <p className="alert fail">{serverProbe.result.error}</p>
+          )}
+
+          {snapshot.errorMessage && <p className="alert fail">{snapshot.errorMessage}</p>}
+          {chatError && <p className="alert fail">{chatError}</p>}
+          {voiceWarning && <p className="alert warn">{voiceWarning}</p>}
+          {micWarning && <p className="alert warn">{micWarning}</p>}
+
+          {interimText && (
+            <p className="interim-box">
+              <strong>Listening:</strong> {interimText}
+            </p>
+          )}
+
+          {handoffCard && (
+            <div className="handoff-card">
+              <div className="handoff-header">
+                <strong>Simulated Human Handoff</strong>
+                <span className={handoffCard.verified ? 'badge ok' : 'badge warn'}>
+                  {handoffCard.verified ? 'Verified Caller' : 'Unverified Caller'}
+                </span>
+              </div>
+              <p className="small">
+                <strong>Customer:</strong> {handoffCard.customerName} |{' '}
+                <strong>Order:</strong> {handoffCard.orderId ?? 'None'}
+              </p>
+              <p className="small">
+                <strong>Reason:</strong> {handoffCard.reasonLabel}{' '}
+                <span className="mono">({handoffCard.reasonCode})</span>
+              </p>
+              <p className="small">
+                <strong>Summary:</strong> {handoffCard.summary}
+              </p>
             </div>
-            <span className="badge ok">
-              {isActive
-                ? 'Voice + text active'
-                : textSessionActive
-                  ? 'Text chat active'
-                  : 'Text chat ready'}
+          )}
+        </section>
+
+        <section className="diag-card conversation-card" aria-label="Conversation">
+          <div className="conversation-header-row">
+            <h3>Conversation ({messages.length})</h3>
+            <span className="muted small">
+              {lastLatency
+                ? `Last reply: ~${(lastLatency.totalLatencyMs / 1000).toFixed(1)}s`
+                : isActive
+                  ? 'Live voice + text'
+                  : 'Ready'}
             </span>
           </div>
 
@@ -760,9 +736,9 @@ export function CallPanel({
                     <line x1="12" x2="12" y1="19" y2="22" />
                   </svg>
                 </span>
-                <p className="conversation-empty-title">No messages yet.</p>
+                <p className="conversation-empty-title">No messages yet</p>
                 <p className="muted small">
-                  Click Start Call to speak with Aria, or type a message below.
+                  Click Start Call to talk with Aria, or type below.
                 </p>
               </div>
             ) : (
@@ -775,43 +751,40 @@ export function CallPanel({
                         ? 'msg-error'
                         : msg.speaker === 'customer'
                           ? 'msg-customer'
-                          : undefined
+                          : 'msg-aria'
                     }
                   >
-                    <span className="mono">[{msg.timestamp}]</span>{' '}
-                    <strong>
-                      {msg.speaker === 'aria'
-                        ? msg.kind === 'error'
-                          ? 'Aria (Error)'
-                          : 'Aria'
-                        : 'Customer'}
-                      :
-                    </strong>{' '}
-                    {msg.text}
-                    {msg.model && (
-                      <span className="muted small">
-                        {' '}
-                        — {msg.model}
-                        {msg.totalLatencyMs !== undefined
-                          ? ` (~${msg.totalLatencyMs} ms approx. total`
-                          : ''}
-                        {msg.serverLatencyMs !== undefined
-                          ? `, ${msg.serverLatencyMs} ms server)`
-                          : msg.totalLatencyMs !== undefined
-                            ? ')'
+                    <div className="msg-meta-row">
+                      <strong className={msg.speaker === 'aria' ? 'speaker-aria' : 'speaker-customer'}>
+                        {msg.speaker === 'aria'
+                          ? msg.kind === 'error'
+                            ? 'Aria (Error)'
+                            : 'Aria (AI Voice)'
+                          : 'Customer (You)'}
+                      </strong>
+                      <span className="muted small mono">{msg.timestamp}</span>
+                    </div>
+                    <p className="msg-body">{msg.text}</p>
+                    {msg.totalLatencyMs !== undefined && (
+                      <div className="msg-latency-row muted small">
+                        <span>
+                          Latency: {(msg.totalLatencyMs / 1000).toFixed(1)}s
+                          {msg.serverLatencyMs !== undefined
+                            ? ` (${msg.serverLatencyMs} ms server)`
                             : ''}
-                      </span>
+                        </span>
+                      </div>
                     )}
                   </li>
                 ))}
               </ul>
             )}
 
-            <div className="chat-composer">
-              <textarea
+            <div className="chat-composer-inline">
+              <input
+                type="text"
                 aria-label="Write a message to Aria"
-                rows={2}
-                placeholder="Write a message to Aria..."
+                placeholder="Type a message to Aria..."
                 value={draftText}
                 onChange={(ev) => setDraftText(ev.target.value)}
                 onKeyDown={(ev) => {
@@ -825,37 +798,37 @@ export function CallPanel({
                   }
                 }}
               />
-              <div className="chat-composer-footer">
-                <span className="muted small">
-                  For order help, Aria may ask for your order ID and phone digits.
-                </span>
-                <button
-                  type="button"
-                  className="btn primary btn-sm"
-                  disabled={!draftText.trim() || turnStatus === 'Thinking'}
-                  onClick={handleSendTypedMessage}
-                >
-                  {turnStatus === 'Thinking' ? 'Sending...' : 'Send message'}
-                </button>
-              </div>
+              <button
+                type="button"
+                className="btn primary btn-send-icon"
+                aria-label="Send message"
+                title="Send message"
+                disabled={!draftText.trim() || turnStatus === 'Thinking'}
+                onClick={handleSendTypedMessage}
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="m22 2-7 20-4-9-9-4Z" />
+                  <path d="M22 2 11 13" />
+                </svg>
+              </button>
             </div>
 
             <div className="latency-footer">
               {lastLatency ? (
                 <>
-                  <strong>Last reply (approx.):</strong> ~{lastLatency.totalLatencyMs} ms (includes{' '}
-                  {UTTERANCE_SETTLE_MS} ms pause wait) | <strong>Server:</strong>{' '}
-                  {lastLatency.serverLatencyMs} ms ({lastLatency.modelCalls ?? 1} call
-                  {(lastLatency.modelCalls ?? 1) > 1 ? 's' : ''}) |{' '}
-                  <code>{lastLatency.model}</code>
+                  <strong>Latency:</strong> ~{lastLatency.totalLatencyMs} ms (incl.{' '}
+                  {UTTERANCE_SETTLE_MS} ms settle) | <strong>Server:</strong>{' '}
+                  {lastLatency.serverLatencyMs} ms | Mic: {voiceSettings.language}
                 </>
               ) : (
-                <span>Live Response Latency: -- ms</span>
+                <span>
+                  Mic: {voiceSettings.language} ({resolveInitialSttLang(voiceSettings.language)})
+                </span>
               )}
             </div>
           </div>
-        </div>
-      </section>
+        </section>
+      </div>
 
       {middlePanel}
 
@@ -872,23 +845,31 @@ export function CallPanel({
 
         {orderState.storageWarning && <p className="alert warn">{orderState.storageWarning}</p>}
 
-        <div className="orders-grid">
+        <div className="orders-list">
           {orderState.orders.map((order) => (
             <div key={order.orderId} className="order-row-card">
-              <div className="order-row-top">
-                <strong>{order.orderId}</strong>
-                <div className="order-badges-right">
-                  <span className={getOrderStatusBadgeClass(order.status)}>{order.status}</span>
+              <div className="order-card-main">
+                <div className="order-card-title-row">
+                  <strong>{order.orderId}</strong>
                   {order.status === 'Processing' && (
                     <span className="cancellable-hint">Cancellable</span>
                   )}
                 </div>
+                <div className="muted small">
+                  {order.customerName} • <code>{order.phoneLast4}</code>
+                </div>
+                <div className="small order-item-name">{order.item}</div>
               </div>
-              <div className="small">
-                {order.customerName} (digits: <code>{order.phoneLast4}</code>) • {order.item} (
-                {order.valueFormatted}, {order.paymentMethod})
+              <div className="order-card-right">
+                <div className="order-status-line">
+                  <span className="order-price-tag">
+                    {order.valueFormatted}
+                    {order.paymentMethod === 'COD' ? ' COD' : ''}
+                  </span>
+                  <span className={getOrderStatusBadgeClass(order.status)}>{order.status}</span>
+                </div>
+                <div className="muted small order-estimate">{order.deliveryEstimate}</div>
               </div>
-              <div className="muted small">{order.deliveryEstimate}</div>
             </div>
           ))}
         </div>

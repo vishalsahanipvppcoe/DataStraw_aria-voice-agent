@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import './App.css';
+import { fetchStatusHealth, type ParsedStatusResult } from './call/callState.ts';
 import { CallPanel } from './components/CallPanel.tsx';
 import { CallHistoryPanel } from './components/CallHistoryPanel.tsx';
 import { ControlPanel } from './components/ControlPanel.tsx';
@@ -31,7 +32,29 @@ export function App() {
   const [turnBusy, setTurnBusy] = useState(false);
   const [previewNotice, setPreviewNotice] = useState<string | null>(null);
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
+  const [serverProbe, setServerProbe] = useState<{
+    checking: boolean;
+    result: ParsedStatusResult | null;
+  }>({ checking: true, result: null });
   const previewRunnerRef = useRef<((voice: VoiceOptionLike) => void) | null>(null);
+
+  const runServerCheck = useCallback(async () => {
+    setServerProbe((prev) => ({ checking: true, result: prev.result }));
+    const result = await fetchStatusHealth();
+    setServerProbe({ checking: false, result });
+  }, []);
+
+  useEffect(() => {
+    const statusAbort = new AbortController();
+    void fetchStatusHealth(statusAbort.signal).then((result) => {
+      if (!statusAbort.signal.aborted) {
+        setServerProbe({ checking: false, result });
+      }
+    });
+    return () => {
+      statusAbort.abort();
+    };
+  }, []);
 
   useEffect(() => {
     if (!('speechSynthesis' in window)) {
@@ -82,6 +105,10 @@ export function App() {
     setActiveTab('history');
   }, []);
 
+  const handleServerProbeUpdate = useCallback((result: ParsedStatusResult) => {
+    setServerProbe({ checking: false, result });
+  }, []);
+
   return (
     <div className="app-container">
       <nav className="top-nav" aria-label="Workspace Views">
@@ -96,35 +123,77 @@ export function App() {
           <span className="brand-divider">|</span>
           <span className="brand-subtitle">Aria Voice Agent</span>
         </div>
-        <div className="nav-tabs">
-          <button
-            type="button"
-            className={activeTab === 'call' ? 'btn active' : 'btn'}
-            onClick={() => setActiveTab('call')}
-          >
-            Aria Call
-          </button>
-          <button
-            type="button"
-            className={activeTab === 'history' ? 'btn active' : 'btn'}
-            onClick={() => setActiveTab('history')}
-          >
-            Call History ({callHistoryState.records.length})
-          </button>
-          <button
-            type="button"
-            className={activeTab === 'dashboard' ? 'btn active' : 'btn'}
-            onClick={() => setActiveTab('dashboard')}
-          >
-            Manager Dashboard
-          </button>
-          <button
-            type="button"
-            className={activeTab === 'diagnostics' ? 'btn active' : 'btn'}
-            onClick={() => setActiveTab('diagnostics')}
-          >
-            Speech Diagnostics
-          </button>
+
+        <div className="nav-right-group">
+          <div className="nav-tabs">
+            <button
+              type="button"
+              className={activeTab === 'call' ? 'btn active' : 'btn'}
+              onClick={() => setActiveTab('call')}
+            >
+              Aria Call
+            </button>
+            <button
+              type="button"
+              className={activeTab === 'history' ? 'btn active' : 'btn'}
+              onClick={() => setActiveTab('history')}
+            >
+              Call History ({callHistoryState.records.length})
+            </button>
+            <button
+              type="button"
+              className={activeTab === 'dashboard' ? 'btn active' : 'btn'}
+              onClick={() => setActiveTab('dashboard')}
+            >
+              Manager Dashboard
+            </button>
+            <button
+              type="button"
+              className={activeTab === 'diagnostics' ? 'btn active' : 'btn'}
+              onClick={() => setActiveTab('diagnostics')}
+            >
+              Speech Diagnostics
+            </button>
+          </div>
+
+          <div className="nav-server-group">
+            <span
+              className={
+                serverProbe.checking
+                  ? 'server-dot-pill warn'
+                  : serverProbe.result?.ok
+                    ? 'server-dot-pill ok'
+                    : 'server-dot-pill fail'
+              }
+              title={
+                serverProbe.result && !serverProbe.result.ok
+                  ? (serverProbe.result.error ?? 'Server unavailable')
+                  : 'API and Gemini connectivity'
+              }
+            >
+              <span className="status-dot" aria-hidden="true" />
+              {serverProbe.checking
+                ? 'Checking server'
+                : serverProbe.result?.ok
+                  ? 'Server Ready'
+                  : 'Server Offline'}
+            </span>
+            <button
+              type="button"
+              className="btn-icon"
+              aria-label="Recheck server"
+              title="Recheck server"
+              disabled={serverProbe.checking || callActive}
+              onClick={() => {
+                void runServerCheck();
+              }}
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" />
+                <path d="M21 3v5h-5" />
+              </svg>
+            </button>
+          </div>
         </div>
       </nav>
 
@@ -133,6 +202,8 @@ export function App() {
           <CallPanel
             voiceSettings={settingsState.settings}
             voices={voices}
+            serverProbe={serverProbe}
+            onServerProbeUpdate={handleServerProbeUpdate}
             onCallActiveChange={setCallActive}
             onTurnBusyChange={setTurnBusy}
             registerPreviewRunner={registerPreviewRunner}

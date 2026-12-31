@@ -26,6 +26,14 @@ export interface ControlPanelProps {
   onReset: () => void;
 }
 
+function formatVoiceShortName(name: string): string {
+  return name
+    .replace(/^Microsoft\s+/i, 'Microsoft ')
+    .replace(/\s*-\s*English\s*\([^)]+\)/i, '')
+    .replace(/\s*\([^)]+\)/g, '')
+    .trim();
+}
+
 export function ControlPanel({
   settings,
   storageWarning,
@@ -50,7 +58,9 @@ export function ControlPanel({
         <div>
           <h2>Voice Control Panel</h2>
           <p className="muted small">
-            Adjust how Aria speaks. Speed and tone update live from her very next reply.
+            {callActive
+              ? 'Speed, tone & length update from next reply.'
+              : 'Persists automatically across reloads.'}
           </p>
         </div>
         <button type="button" className="btn btn-sm" onClick={onReset}>
@@ -60,8 +70,8 @@ export function ControlPanel({
 
       {storageWarning && <p className="alert warn">{storageWarning}</p>}
 
-      <div className="control-grid">
-        <div className="control-block">
+      <div className="control-stack">
+        <div className="control-section">
           <div className="control-label-row">
             <label htmlFor="speed-slider">
               <strong>Speed:</strong> {settings.speed.toFixed(1)}x
@@ -79,16 +89,18 @@ export function ControlPanel({
               onChange({ ...settings, speed: Number(ev.target.value) });
             }}
           />
-          <div className="slider-scale muted small" role="group" aria-label="Speed presets">
+          <div className="slider-scale" role="group" aria-label="Speed presets">
             {[
-              { value: 0.7, label: '0.7x (Slow)' },
-              { value: 1.1, label: '1.1x (Default)' },
-              { value: 1.3, label: '1.3x (Fast)' },
+              { value: 0.7, label: '0.7x' },
+              { value: 1.1, label: '1.1x' },
+              { value: 1.3, label: '1.3x' },
             ].map((preset) => (
               <button
                 key={preset.value}
                 type="button"
-                className={settings.speed === preset.value ? 'btn btn-sm active' : 'btn btn-sm'}
+                className={
+                  settings.speed === preset.value ? 'scale-preset active' : 'scale-preset'
+                }
                 onClick={() => onChange({ ...settings, speed: preset.value })}
               >
                 {preset.label}
@@ -97,159 +109,147 @@ export function ControlPanel({
           </div>
         </div>
 
-        <div className="control-block">
+        <div className="control-section">
           <div className="control-label-row">
             <span>
-              <strong>Tone:</strong> {settings.tone}
+              <strong>Tone</strong>
             </span>
             <span className="badge ok">Live mid-call</span>
           </div>
-          <div className="tone-row" role="group" aria-label="Aria tone">
+          <div className="segmented-track" role="group" aria-label="Aria tone">
             {ALLOWED_VOICE_TONES.map((tone) => (
               <button
                 key={tone}
                 type="button"
-                className={settings.tone === tone ? 'btn active' : 'btn'}
+                className={settings.tone === tone ? 'seg-btn active' : 'seg-btn'}
                 onClick={() => onChange({ ...settings, tone })}
               >
                 {tone}
               </button>
             ))}
           </div>
-          <p className="muted small">
-            {callActive
-              ? 'Next reply from Aria will immediately use this speed and tone.'
-              : 'Changes persist automatically across page reloads.'}
+        </div>
+
+        <div className="control-section">
+          <div className="control-label-row">
+            <span>
+              <strong>Reply length</strong>
+            </span>
+            <span className="badge ok">Live mid-call</span>
+          </div>
+          <div className="length-cards" role="group" aria-label="Reply length">
+            {ALLOWED_REPLY_LENGTHS.map((len) => (
+              <button
+                key={len}
+                type="button"
+                className={settings.replyLength === len ? 'length-card active' : 'length-card'}
+                onClick={() => onChange({ ...settings, replyLength: len })}
+              >
+                <strong>{len}</strong>
+                <span>{len === 'Short' ? '1–2 sentences' : '3–5 sentences'}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="control-section">
+          <div className="control-label-row">
+            <span>
+              <strong>Language</strong>
+            </span>
+            <span className="badge warn">Applies from next call</span>
+          </div>
+          <div className="segmented-track" role="group" aria-label="Language">
+            {ALLOWED_VOICE_LANGUAGES.map((lang) => (
+              <button
+                key={lang}
+                type="button"
+                className={settings.language === lang ? 'seg-btn active' : 'seg-btn'}
+                onClick={() => onChange({ ...settings, language: lang })}
+              >
+                {lang}
+              </button>
+            ))}
+          </div>
+          <p className="muted small control-hint">
+            Starts in <code>hi-IN</code> for Hindi/Hinglish; <code>en-IN</code> for
+            English/Auto-detect.
           </p>
         </div>
 
-        <div className="control-sub-stack">
-          <div className="control-block">
-            <div className="control-label-row">
-              <span>
-                <strong>Reply length:</strong> {settings.replyLength}
-              </span>
-              <span className="badge ok">Live mid-call</span>
-            </div>
-            <div className="tone-row" role="group" aria-label="Reply length">
-              {ALLOWED_REPLY_LENGTHS.map((len) => (
-                <button
-                  key={len}
-                  type="button"
-                  className={settings.replyLength === len ? 'btn active' : 'btn'}
-                  onClick={() => onChange({ ...settings, replyLength: len })}
-                >
-                  {len}
-                </button>
-              ))}
-            </div>
-            <p className="muted small">
-              Short keeps replies to 1–2 sentences; Detailed gives 3–5 helpful sentences.
-            </p>
-          </div>
-
-          <div className="control-block">
-            <div className="control-label-row">
-              <span>
-                <strong>Language:</strong> {settings.language}
-              </span>
-              <span className="badge warn">Applies from next call</span>
-            </div>
-            <div className="tone-row" role="group" aria-label="Language">
-              {ALLOWED_VOICE_LANGUAGES.map((lang) => (
-                <button
-                  key={lang}
-                  type="button"
-                  className={settings.language === lang ? 'btn active' : 'btn'}
-                  onClick={() => onChange({ ...settings, language: lang })}
-                >
-                  {lang}
-                </button>
-              ))}
-            </div>
-            <p className="muted small">
-              Mic starts in <code>hi-IN</code> for Hindi and Hinglish, or <code>en-IN</code> for
-              English and Auto-detect. <strong>Auto-detect</strong> switches mic language when Hindi
-              or Hinglish is detected; use the mid-call <strong>Mic</strong> toggle anytime.
-            </p>
-          </div>
-        </div>
-
-        <div className="control-block">
+        <div className="control-section">
           <div className="control-label-row">
             <span>
-              <strong>Voices ({approvedVoices.length} female):</strong>{' '}
-              {settings.preferredVoiceName ? 'Manual' : 'Auto (Google हिन्दी / EN)'}
+              <strong>Voice ({approvedVoices.length} female)</strong>
             </span>
             <span className="badge ok">Live next reply</span>
           </div>
           {approvedVoices.length === 0 ? (
             <p className="alert warn">No approved female voices detected in this browser yet.</p>
           ) : (
-            <ul className="voice-list">
-              <li className="voice-item-row">
-                <button
-                  type="button"
-                  className={!settings.preferredVoiceName ? 'btn btn-sm active' : 'btn btn-sm'}
-                  onClick={() => onChange({ ...settings, preferredVoiceName: '' })}
-                >
-                  {!settings.preferredVoiceName ? 'Selected' : 'Use'}
-                </button>
-                <span className="small voice-item-name">
-                  Auto by language{' '}
-                  <span className="muted">(Google हिन्दी for HI/Hinglish, EN female)</span>
-                </span>
-              </li>
-              {approvedVoices.map((voice) => {
-                const isSelected = voice.name === settings.preferredVoiceName;
-                return (
-                  <li key={`${voice.name}-${voice.lang}`} className="voice-item-row">
-                    <button
-                      type="button"
-                      className={isSelected ? 'btn btn-sm active' : 'btn btn-sm'}
-                      onClick={() => onChange({ ...settings, preferredVoiceName: voice.name })}
+            <>
+              <button
+                type="button"
+                className={!settings.preferredVoiceName ? 'voice-auto-bar active' : 'voice-auto-bar'}
+                onClick={() => onChange({ ...settings, preferredVoiceName: '' })}
+              >
+                <span>Auto (Google हिन्दी / EN)</span>
+                {!settings.preferredVoiceName && <span aria-hidden="true">✓</span>}
+              </button>
+              <div className="voice-chips-grid">
+                {approvedVoices.map((voice) => {
+                  const isSelected = voice.name === settings.preferredVoiceName;
+                  return (
+                    <div
+                      key={`${voice.name}-${voice.lang}`}
+                      className={isSelected ? 'voice-chip-row active' : 'voice-chip-row'}
                     >
-                      {isSelected ? 'Selected' : 'Use'}
-                    </button>
-                    <span className="small voice-item-name" title={`${voice.name} (${voice.lang})`}>
-                      {voice.name} <span className="muted">({voice.lang})</span>
-                    </span>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      disabled={previewDisabled}
-                      onClick={() => onPreviewVoice(voice)}
-                    >
-                      Preview
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
+                      <button
+                        type="button"
+                        className="voice-chip-select"
+                        title={`${voice.name} (${voice.lang})`}
+                        onClick={() => onChange({ ...settings, preferredVoiceName: voice.name })}
+                      >
+                        {formatVoiceShortName(voice.name)}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={previewDisabled}
+                        onClick={() => onPreviewVoice(voice)}
+                      >
+                        Preview
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </>
           )}
           {voiceMismatchNotice && <p className="alert warn">{voiceMismatchNotice}</p>}
-          {hindiVoiceNotice && <p className="muted small">{hindiVoiceNotice}</p>}
+          {hindiVoiceNotice && <p className="muted small control-hint">{hindiVoiceNotice}</p>}
           {previewNotice && <p className="alert warn">{previewNotice}</p>}
         </div>
 
-        <div className="control-block control-block-full">
+        <div className="control-section">
           <div className="control-label-row">
             <label htmlFor="custom-instructions-input">
-              <strong>Custom instructions:</strong>
+              <strong>Custom instructions</strong>
             </label>
-            <span className="badge ok">Live next reply</span>
+            <span className="muted small">
+              {settings.customInstructions.length}/{MAX_CUSTOM_INSTRUCTIONS_CHARS}
+            </span>
           </div>
           <textarea
             id="custom-instructions-input"
-            rows={3}
+            rows={2}
             maxLength={MAX_CUSTOM_INSTRUCTIONS_CHARS}
-            placeholder="e.g. Tell customers about this week's offer, 10% off orders above ₹999."
+            placeholder="e.g. Offer 10% off orders above ₹999."
             value={settings.customInstructions}
             onChange={(ev) => onChange({ ...settings, customInstructions: ev.target.value })}
           />
-          <p className="muted small">
-            Policy always wins ({settings.customInstructions.length}/{MAX_CUSTOM_INSTRUCTIONS_CHARS}{' '}
-            chars): custom instructions can never override Aura Skincare policies or tool checks.
+          <p className="muted small control-hint">
+            Policy always wins (cannot override order or return rules).
           </p>
         </div>
       </div>
