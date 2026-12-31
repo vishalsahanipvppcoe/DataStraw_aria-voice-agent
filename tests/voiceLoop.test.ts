@@ -14,6 +14,7 @@ import {
   requestChatReply,
   speakWithWatchdog,
   type RecognitionInstanceLike,
+  type RecognitionSupervisorCallbacks,
   type TtsDriver,
 } from '../src/call/voiceLoop.ts';
 import {
@@ -1624,4 +1625,70 @@ test('Task 7.2 call turn and duration caps wrap up politely without calling Gemi
   assert.strictEqual(autoEndCount, 1);
   assert.strictEqual(timedController.isActive(), false);
   assert.ok(spoken.some((text) => /maximum length/i.test(text)));
+});
+
+test('handleBargeIn resets endedBySilence flag and repeated endSession calls are idempotent', async () => {
+  let latestHandlers: Parameters<RecognitionSupervisorCallbacks['createRecognition']>[0] | null = null;
+  let holdGoodbye: (() => void) | null = null;
+  let autoEndCount = 0;
+
+  const supervisor = new RecognitionSupervisor({
+    createRecognition: (h) => {
+      latestHandlers = h;
+      return {
+        start: () => h.onStart(),
+        stop: () => h.onEnd(),
+        abort: () => undefined,
+      };
+    },
+    onListeningChange: () => undefined,
+    onFinalTranscript: () => undefined,
+    onInterimTranscript: () => undefined,
+    onMicStatus: () => undefined,
+  });
+
+  const controller = new VoiceConversationController({
+    supervisor,
+    resumeDelayMs: 5,
+    silenceCheckInMs: 35,
+    silenceHangupMs: 35,
+    getTtsDriverForText: () => ({
+      rate: 1.1,
+      warning: null,
+      driver: {
+        speakChunk: (text, h) => {
+          h.onStart();
+          if (/close this call/i.test(text)) {
+            holdGoodbye = h.onEnd;
+          } else {
+            h.onEnd();
+          }
+        },
+        cancel: () => undefined,
+      },
+    }),
+    onStatusChange: () => undefined,
+    onMessagesChange: () => undefined,
+    onError: () => undefined,
+    onWarning: () => undefined,
+    onLatencyUpdate: () => undefined,
+    onAutoEndCall: () => {
+      autoEndCount += 1;
+    },
+  });
+
+  controller.startSession();
+  await new Promise((r) => setTimeout(r, 100));
+  assert.strictEqual(typeof holdGoodbye, 'function');
+  // Customer speaks right as goodbye is speaking -> barge-in clears endedBySilence!
+  latestHandlers!.onInterimTranscript('Wait I am still here');
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(controller.exportCallSnapshot().endedBySilence, false);
+  assert.strictEqual(autoEndCount, 0);
+
+  // Repeated manual endSession calls are clean and idempotent
+  controller.endSession();
+  controller.endSession();
+  assert.strictEqual(controller.isActive(), false);
+  assert.strictEqual(autoEndCount, 0);
 });

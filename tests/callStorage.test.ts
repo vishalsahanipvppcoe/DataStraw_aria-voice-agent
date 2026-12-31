@@ -97,3 +97,14 @@ test('loadCallRecords and saveCallRecord handle corrupt JSON and QuotaExceededEr
   assert.strictEqual(savedFull.records.length, 1);
   assert.match(savedFull.storageWarning ?? '', /quota/i);
 });
+
+test('saveCallRecord deduplicates repeated saves of the same call_id', () => {
+  const storage = createMemoryStorage();
+  const rec = makeSampleRecord('CALL-0001');
+  saveCallRecord(rec, storage);
+  const secondSave = saveCallRecord(rec, storage);
+
+  assert.strictEqual(secondSave.ok, true);
+  assert.strictEqual(secondSave.records.length, 1);
+  assert.strictEqual(loadCallRecords(storage).records.length, 1);
+});
