@@ -40,6 +40,49 @@ export const MAX_CALL_TURNS = 20;
 export const MAX_CALL_DURATION_MS = 10 * 60 * 1000;
 export const DEFAULT_STT_LANG = 'en-IN';
 
+const GOODBYE_TRIGGER_WORDS = new Set(['bye', 'goodbye', 'अलविदा', 'बाय']);
+const GOODBYE_CONTINUATION_WORDS = new Set([
+  'wait',
+  'ruko',
+  'hold',
+  'order',
+  'cancel',
+  'return',
+  'damage',
+  'damaged',
+  'shipping',
+  'cod',
+  'human',
+  'agent',
+  'what',
+  'where',
+  'when',
+  'how',
+  'why',
+  'kya',
+  'kab',
+  'kahan',
+  'kaise',
+]);
+
+/**
+ * Matches concise closing phrases ("bye", "thanks, goodbye", "अच्छा बाय") while
+ * ignoring questions or utterances that still mention orders, waiting, or policy topics.
+ */
+export function isExplicitCustomerGoodbye(text: string): boolean {
+  if (!text || /[?？]/.test(text)) {
+    return false;
+  }
+  const tokens = tokenizeBargeInWords(text);
+  if (tokens.length === 0 || tokens.length > 8) {
+    return false;
+  }
+  return (
+    tokens.some((token) => GOODBYE_TRIGGER_WORDS.has(token)) &&
+    !tokens.some((token) => GOODBYE_CONTINUATION_WORDS.has(token))
+  );
+}
+
 export interface ChatTurnPayload {
   role: 'user' | 'model';
   text: string;
@@ -1629,11 +1672,27 @@ export class VoiceConversationController {
       MAX_CLIENT_HISTORY_TURNS,
     );
 
-    this.speakReply(myGen, outcome.reply, lastWordsAt, {
-      model: outcome.model,
-      serverLatencyMs: outcome.serverLatencyMs,
-      modelCalls: outcome.modelCalls,
-    });
+    const shouldCloseAfterGoodbye =
+      this.voiceEnabled &&
+      !outcome.pendingCancelOrderId &&
+      isExplicitCustomerGoodbye(trimmed);
+
+    if (shouldCloseAfterGoodbye) {
+      this.autoEndingCall = true;
+      this.clearSilenceTimer();
+    }
+
+    this.speakReply(
+      myGen,
+      outcome.reply,
+      lastWordsAt,
+      {
+        model: outcome.model,
+        serverLatencyMs: outcome.serverLatencyMs,
+        modelCalls: outcome.modelCalls,
+      },
+      shouldCloseAfterGoodbye ? { endCallOnComplete: true } : undefined,
+    );
   }
 
   endSession() {

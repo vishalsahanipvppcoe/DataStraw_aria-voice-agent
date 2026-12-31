@@ -11,6 +11,7 @@ import {
   capConversationHistory,
   coalesceSpeechChunks,
   computeWatchdogMs,
+  isExplicitCustomerGoodbye,
   requestChatReply,
   speakWithWatchdog,
   type RecognitionInstanceLike,
@@ -1691,4 +1692,83 @@ test('handleBargeIn resets endedBySilence flag and repeated endSession calls are
   controller.endSession();
   assert.strictEqual(controller.isActive(), false);
   assert.strictEqual(autoEndCount, 0);
+});
+
+test('Explicit customer goodbye waits for full spoken farewell before auto-ending and saving once', async () => {
+  assert.strictEqual(isExplicitCustomerGoodbye('Thanks, bye!'), true);
+  assert.strictEqual(isExplicitCustomerGoodbye('I want to buy a serum'), false);
+  assert.strictEqual(isExplicitCustomerGoodbye('Wait bye I have a question?'), false);
+  assert.strictEqual(isExplicitCustomerGoodbye('Bye, cancel my order ORD-103'), false);
+
+  let holdFarewellEnd: (() => void) | null = null;
+  let endedCount = 0;
+
+  const supervisor = new RecognitionSupervisor({
+    createRecognition: (h) => ({
+      start: () => h.onStart(),
+      stop: () => h.onEnd(),
+      abort: () => undefined,
+    }),
+    onListeningChange: () => undefined,
+    onFinalTranscript: () => undefined,
+    onInterimTranscript: () => undefined,
+    onMicStatus: () => undefined,
+  });
+
+  const controller = new VoiceConversationController({
+    supervisor,
+    resumeDelayMs: 5,
+    silenceCheckInMs: 40,
+    silenceHangupMs: 40,
+    getTtsDriverForText: () => ({
+      rate: 1.1,
+      warning: null,
+      driver: {
+        speakChunk: (text, h) => {
+          h.onStart();
+          if (text.includes('Thank you for calling Aura Skincare')) {
+            holdFarewellEnd = h.onEnd;
+          } else {
+            h.onEnd();
+          }
+        },
+        cancel: () => undefined,
+      },
+    }),
+    fetchImpl: async () =>
+      Response.json({
+        ok: true,
+        reply: 'Thank you for calling Aura Skincare. Have a wonderful day!',
+        model: 'gemini-3.1-flash-lite',
+        fallbackUsed: false,
+        serverLatencyMs: 30,
+      }),
+    onStatusChange: () => undefined,
+    onMessagesChange: () => undefined,
+    onError: () => undefined,
+    onWarning: () => undefined,
+    onLatencyUpdate: () => undefined,
+    onAutoEndCall: () => {
+      endedCount += 1;
+      controller.endSession();
+    },
+  });
+
+  controller.startSession();
+  await new Promise((r) => setTimeout(r, 15));
+  await controller.handleFinalTranscript('Thank you, bye!', 100);
+
+  // Must NOT cut off or end while farewell TTS is still speaking
+  assert.strictEqual(endedCount, 0);
+  assert.strictEqual(controller.isActive(), true);
+  assert.strictEqual(typeof holdFarewellEnd, 'function');
+
+  // Finish spoken farewell -> ends automatically once with endedBySilence=false
+  (holdFarewellEnd as (() => void) | null)?.();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(endedCount, 1);
+  assert.strictEqual(controller.isActive(), false);
+  const snap = controller.exportCallSnapshot();
+  assert.strictEqual(snap.endedBySilence, false);
+  assert.strictEqual(snap.transcript.some((m) => m.speaker === 'customer' && m.text === 'Thank you, bye!'), true);
 });
