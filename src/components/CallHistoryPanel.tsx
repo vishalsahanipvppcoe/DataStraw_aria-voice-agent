@@ -23,6 +23,19 @@ function formatResolutionBadgeClass(status: StructuredCallRecord['resolution_sta
 }
 
 export function CallRecordDetailCard({ record }: { record: StructuredCallRecord }) {
+  const [copiedCallId, setCopiedCallId] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const copied = copiedCallId === record.call_id;
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const structuredJson = {
     call_id: record.call_id,
     channel: record.channel ?? 'voice',
@@ -37,6 +50,26 @@ export function CallRecordDetailCard({ record }: { record: StructuredCallRecord 
     customer_sentiment: record.customer_sentiment,
     voice_settings: record.voice_settings,
     call_summary: record.call_summary,
+  };
+
+  const formattedJson = JSON.stringify(structuredJson, null, 2);
+
+  const handleCopyJson = () => {
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return;
+    const callId = record.call_id;
+    void navigator.clipboard.writeText(formattedJson).then(
+      () => {
+        setCopiedCallId(callId);
+        if (copyTimerRef.current !== null) {
+          window.clearTimeout(copyTimerRef.current);
+        }
+        copyTimerRef.current = window.setTimeout(() => {
+          setCopiedCallId(null);
+          copyTimerRef.current = null;
+        }, 1500);
+      },
+      () => {},
+    );
   };
 
   return (
@@ -79,7 +112,9 @@ export function CallRecordDetailCard({ record }: { record: StructuredCallRecord 
 
       <div className="columns-two">
         <div>
-          <h4>Transcript ({record.transcript.length})</h4>
+          <div className="record-section-header">
+            <h4>Transcript ({record.transcript.length})</h4>
+          </div>
           {record.transcript.length === 0 ? (
             <p className="muted small">No transcript turns recorded.</p>
           ) : (
@@ -103,8 +138,13 @@ export function CallRecordDetailCard({ record }: { record: StructuredCallRecord 
         </div>
 
         <div>
-          <h4>Structured Record JSON</h4>
-          <pre className="json-preview">{JSON.stringify(structuredJson, null, 2)}</pre>
+          <div className="record-section-header">
+            <h4>Structured Record JSON</h4>
+            <button type="button" className="btn btn-sm" onClick={handleCopyJson}>
+              {copied ? 'Copied' : 'Copy JSON'}
+            </button>
+          </div>
+          <pre className="json-preview">{formattedJson}</pre>
         </div>
       </div>
     </div>

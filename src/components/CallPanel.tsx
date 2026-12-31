@@ -873,14 +873,14 @@ export function CallPanel({
             </div>
           ))}
         </div>
-
-        {lastCallRecord && !isSessionOpen && (
-          <div className="orders-latest-record">
-            <h3>Latest Call Record</h3>
-            <CallRecordDetailCard record={lastCallRecord} />
-          </div>
-        )}
       </section>
+
+      {lastCallRecord && !isSessionOpen && (
+        <section className="diag-card latest-record-row" aria-label="Latest Call Record">
+          <h2 className="latest-record-title">Latest Call Record</h2>
+          <CallRecordDetailCard record={lastCallRecord} />
+        </section>
+      )}
     </>
   );
 }

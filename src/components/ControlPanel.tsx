@@ -26,14 +26,6 @@ export interface ControlPanelProps {
   onReset: () => void;
 }
 
-function formatVoiceShortName(name: string): string {
-  return name
-    .replace(/^Microsoft\s+/i, 'Microsoft ')
-    .replace(/\s*-\s*English\s*\([^)]+\)/i, '')
-    .replace(/\s*\([^)]+\)/g, '')
-    .trim();
-}
-
 export function ControlPanel({
   settings,
   storageWarning,
@@ -179,39 +171,41 @@ export function ControlPanel({
 
         <div className="control-section">
           <div className="control-label-row">
-            <span>
-              <strong>Voice ({approvedVoices.length} female)</strong>
-            </span>
+            <label htmlFor="system-voice-select">
+              <strong>System voice ({approvedVoices.length} female)</strong>
+            </label>
             <span className="badge ok">Live next reply</span>
           </div>
           {approvedVoices.length === 0 ? (
             <p className="alert warn">No approved female voices detected in this browser yet.</p>
           ) : (
             <>
-              <button
-                type="button"
-                className={!settings.preferredVoiceName ? 'voice-auto-bar active' : 'voice-auto-bar'}
-                onClick={() => onChange({ ...settings, preferredVoiceName: '' })}
+              <select
+                id="system-voice-select"
+                className="voice-select-dropdown"
+                value={settings.preferredVoiceName}
+                onChange={(ev) => onChange({ ...settings, preferredVoiceName: ev.target.value })}
               >
-                <span>Auto (Google हिन्दी / EN)</span>
-                {!settings.preferredVoiceName && <span aria-hidden="true">✓</span>}
-              </button>
-              <div className="voice-chips-grid">
-                {approvedVoices.map((voice) => {
-                  const isSelected = voice.name === settings.preferredVoiceName;
-                  return (
-                    <div
-                      key={`${voice.name}-${voice.lang}`}
-                      className={isSelected ? 'voice-chip-row active' : 'voice-chip-row'}
-                    >
-                      <button
-                        type="button"
-                        className="voice-chip-select"
-                        title={`${voice.name} (${voice.lang})`}
-                        onClick={() => onChange({ ...settings, preferredVoiceName: voice.name })}
-                      >
-                        {formatVoiceShortName(voice.name)}
-                      </button>
+                <option value="">Automatic (Google हिन्दी / EN female)</option>
+                {approvedVoices.map((voice) => (
+                  <option key={`${voice.name}-${voice.lang}`} value={voice.name}>
+                    {voice.name} ({voice.lang})
+                  </option>
+                ))}
+              </select>
+
+              <details className="preview-dropdown">
+                <summary className="preview-dropdown-summary">
+                  <span>Preview available voices</span>
+                  <span className="muted small">{approvedVoices.length} voices</span>
+                </summary>
+                <ul className="voice-preview-scroll">
+                  {approvedVoices.map((voice) => (
+                    <li key={`preview-${voice.name}-${voice.lang}`} className="voice-preview-card">
+                      <div className="voice-preview-meta">
+                        <strong>{voice.name}</strong>
+                        <span className="muted small">{voice.lang}</span>
+                      </div>
                       <button
                         type="button"
                         className="btn btn-sm"
@@ -220,10 +214,10 @@ export function ControlPanel({
                       >
                         Preview
                       </button>
-                    </div>
-                  );
-                })}
-              </div>
+                    </li>
+                  ))}
+                </ul>
+              </details>
             </>
           )}
           {voiceMismatchNotice && <p className="alert warn">{voiceMismatchNotice}</p>}
