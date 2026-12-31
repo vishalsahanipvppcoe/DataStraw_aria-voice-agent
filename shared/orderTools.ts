@@ -444,6 +444,42 @@ export function containsUnauthorizedCancelledClaim(
   return hasEnglishClaim || hasHinglishClaim || hasHindiClaim;
 }
 
+const DISCOUNT_QUERY_RE =
+  /\b(?:discounts?|offers?|coupons?|promo(?:tion|s)?|vouchers?|sale|chhoot|choot)\b|डिस्काउंट|छूट|कूपन|ऑफर|ऑफ़र|प्रोमो/iu;
+
+const EXPLICIT_HUMAN_ASK_RE =
+  /\b(?:human|person|agent|representative|manager|executive)\b|ह्यूमन|इंसान|एजेंट|मैनेजर/iu;
+
+/**
+ * Identifies discount/offer/coupon policy questions across English, Hinglish, and Hindi,
+ * excluding turns where the caller explicitly asks for a human agent.
+ */
+export function isDiscountPolicyQuestion(utterance: string): boolean {
+  return DISCOUNT_QUERY_RE.test(utterance) && !EXPLICIT_HUMAN_ASK_RE.test(utterance);
+}
+
+/**
+ * Detects invented discount offers, promo percentages, coupon codes, or unnecessary
+ * "no policy info / connect to human" claims on discount queries when no manager offer exists.
+ */
+export function containsInventedDiscountClaim(
+  reply: string,
+  hasCustomInstructions: boolean,
+): boolean {
+  if (hasCustomInstructions) {
+    return false;
+  }
+  const hasPromoOrPercentage =
+    /\b\d{1,3}\s*%\s*(?:off|discount|cashback|छूट|डिस्काउंट)?\b|₹\s*\d+\s*off\b|\b(?:promo|coupon|voucher)\s*code\b/iu.test(
+      reply,
+    );
+  const hasFalseActiveOffer =
+    /\b(?:we\s+(?:currently\s+)?have|you\s+can\s+get|enjoy|avail|apply)\s+(?:a|an|this)?\s*(?:special\s+)?(?:discount|offer|deal|promo)\b|\b(?:currently|abhi)\s+(?:ek\s+)?(?:discount|offer|chhoot)\s+(?:available\s+hai|chal\s+raha\s+hai|mil\s+sakta)\b|(?:अभी|फ़िलहाल).{0,25}(?:डिस्काउंट|ऑफ़र|ऑफर|छूट).{0,15}(?:उपलब्ध|मिल\s*सकता|चल\s*रहा)/iu.test(
+      reply,
+    );
+  return hasPromoOrPercentage || hasFalseActiveOffer;
+}
+
 /**
  * Ensures Aria never claims a return was created/approved/scheduled when no return workflow exists
  * (across English, Hindi, and Hinglish).

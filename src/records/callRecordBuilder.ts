@@ -60,7 +60,11 @@ function inferCustomerIntent(params: {
   if (/\b(?:return|refund|wapas|exchange)\b/i.test(transcriptTexts)) {
     return 'RETURN_REQUEST';
   }
-  if (/\b(?:shipping|cod|delivery|policy|offer|discount|cash)\b/i.test(transcriptTexts)) {
+  if (
+    /\b(?:shipping|cod|delivery|policy|offer|discount|coupon|promo|chhoot|choot|cash)\b|डिस्काउंट|छूट|ऑफर|ऑफ़र|कूपन|शिपिंग/iu.test(
+      transcriptTexts,
+    )
+  ) {
     return 'POLICY_INQUIRY';
   }
   return 'GENERAL_INQUIRY';

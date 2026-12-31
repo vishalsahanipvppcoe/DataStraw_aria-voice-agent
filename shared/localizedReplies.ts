@@ -6,12 +6,35 @@ export type VoiceLanguageSetting = 'Auto-detect' | SupportedReplyLanguage;
 const HINGLISH_HINT_RE =
   /\b(?:mera|meri|mere|kya|hai|hain|nahi|nahin|haan|haanji|han|hanji|karo|karna|kardo|mat|batao|bataiye|kab|kahan|kahaan|kaise|kitna|ruko|dhanyavaad|bhai|yaar|chahiye|hogaya|aaya|toota|kharab|krna|krdo|bhejo|dikhao|rakho|sakta|sakti|karke|waala|wala|mujhe|aapka|aapki)\b/i;
 
+const DEVANAGARI_STRONG_ENGLISH_RE =
+  /(?:^|[\s.,?!;:'"()\-।])(?:कैंसिल|कैंसल|चेक|प्लीज|प्लीज़|एक्सप्लेन|कन्फर्म|कन्फ़र्म|ट्रैक|ट्रेक|स्टेटस|हेल्प|कनेक्ट|रिप्लेस|रिप्लेसमेंट|डैमेज|डैमेज्ड|सॉरी|थैंक|थैंक्स)(?=$|[\s.,?!;:'"()\-।])/u;
+
+const DEVANAGARI_MIXED_ENGLISH_RE =
+  /(?:^|[\s.,?!;:'"()\-।])(?:रिटर्न|रिफंड|शिपिंग|पॉलिसी|चार्ज|एजेंट|ह्यूमन|डिस्काउंट|ऑफर|ऑफ़र|कस्टमर|सपोर्ट|ब्रोकन|ब्रोकेन|प्राइस)(?=$|[\s.,?!;:'"()\-।])/gu;
+
+const MIXED_SCRIPT_ENGLISH_RE =
+  /\b(?:cancel|check|return|refund|replace|replacement|damaged|broken|shipping|delivery|track|status|please|help|agent|human|policy|explain|discount|offer|confirm|sorry|thanks)\b/i;
+
 export function detectLanguageFromUtterance(text: string): SupportedReplyLanguage | null {
   const trimmed = text.trim();
   if (!trimmed) {
     return null;
   }
   if (/[\u0900-\u097F]/.test(trimmed)) {
+    if (
+      MIXED_SCRIPT_ENGLISH_RE.test(trimmed) ||
+      DEVANAGARI_STRONG_ENGLISH_RE.test(trimmed)
+    ) {
+      return 'Hinglish';
+    }
+    const mixedHits = new Set(
+      (trimmed.match(DEVANAGARI_MIXED_ENGLISH_RE) ?? []).map((token) =>
+        token.replace(/^[\s.,?!;:'"()\-।]+/, ''),
+      ),
+    );
+    if (mixedHits.size >= 2) {
+      return 'Hinglish';
+    }
     return 'Hindi';
   }
   if (HINGLISH_HINT_RE.test(trimmed)) {
@@ -284,6 +307,17 @@ export function getGuardFallbackText(
       return 'Maine abhi kisi order mein change nahi kiya hai. Please pehle apni order ID aur phone ke last 4 digits bataiye.';
     default:
       return "I haven't changed any order yet. Please share your order ID and the last 4 digits of your phone number so I can verify it first.";
+  }
+}
+
+export function getNoActiveDiscountText(language: SupportedReplyLanguage): string {
+  switch (language) {
+    case 'Hindi':
+      return 'माफ़ कीजिए, अभी हमारे पास कोई सक्रिय डिस्काउंट या प्रमोशनल ऑफ़र नहीं है। क्या मैं आपके किसी ऑर्डर या प्रोडक्ट की जानकारी में मदद कर सकती हूँ?';
+    case 'Hinglish':
+      return 'Sorry, abhi hamare paas koi active discount ya offer nahi hai. Kya main aapke kisi order ya product ke baare mein help kar sakti hoon?';
+    default:
+      return "I'm sorry, there is no active discount or promotional offer available right now. Is there anything else I can help you with regarding an order or product?";
   }
 }
 

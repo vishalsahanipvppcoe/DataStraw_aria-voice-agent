@@ -21,7 +21,12 @@ import {
   getSilenceGoodbyeText,
   resolveReplyLanguage,
   type SupportedReplyLanguage,
+  type VoiceLanguageSetting,
 } from '../../shared/localizedReplies.ts';
+
+export function resolveInitialSttLang(language: VoiceLanguageSetting): 'en-IN' | 'hi-IN' {
+  return language === 'Hindi' || language === 'Hinglish' ? 'hi-IN' : 'en-IN';
+}
 
 export const FIXED_GREETING_TEXT =
   "Hello! I'm Aria from Aura Skincare support. How can I help you today?";
@@ -32,8 +37,10 @@ export const FIXED_ERROR_SPEECH =
 export const BROWSER_CHAT_TIMEOUT_MS = 10500;
 export const MAX_CLIENT_HISTORY_TURNS = 10;
 export const POST_TTS_RESUME_DELAY_MS = 300;
-export const UTTERANCE_SETTLE_MS = 700;
+// Tunable pause-settle wait (ms): lowers reply latency while combining brief mid-sentence pauses.
+export const UTTERANCE_SETTLE_MS = 500;
 export const UTTERANCE_MAX_WAIT_MS = 6000;
+export const STALLED_INTERIM_MS = 2500;
 export const SILENCE_CHECKIN_MS = 10000;
 export const SILENCE_HANGUP_MS = 10000;
 export const SILENCE_RESTART_CAP = 15;
@@ -42,6 +49,110 @@ export const MAX_CALL_DURATION_MS = 10 * 60 * 1000;
 export const DEFAULT_STT_LANG = 'en-IN';
 
 const GOODBYE_TRIGGER_WORDS = new Set(['bye', 'goodbye', 'अलविदा', 'बाय']);
+
+const ORPHANED_INTERIM_FILLERS = new Set([
+  'uh',
+  'um',
+  'ah',
+  'eh',
+  'oh',
+  'hmm',
+  'hm',
+  'mm',
+  'er',
+  'a',
+]);
+
+function normalizeInterimKey(text: string): string {
+  return text.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function stripWordEdgePunctuation(word: string): string {
+  return word.replace(/^[^\p{L}\p{M}\p{N}]+|[^\p{L}\p{M}\p{N}]+$/gu, '').toLowerCase();
+}
+
+/**
+ * Strips boundary overlap when Chrome repeats finalized prefix words at the
+ * start of a trailing or restarted interim transcript (e.g. "Mera order" +
+ * "Mera order kaha hai" -> "kaha hai").
+ */
+export function extractTrailingOverlapResidual(existingText: string, candidateText: string): string {
+  const cleanCandidate = candidateText.trim().replace(/\s+/g, ' ');
+  if (!cleanCandidate) {
+    return '';
+  }
+  const cleanExisting = existingText.trim().replace(/\s+/g, ' ');
+  if (!cleanExisting) {
+    return cleanCandidate;
+  }
+
+  const existingWords = cleanExisting.split(' ');
+  const candidateWords = cleanCandidate.split(' ');
+  const existingNorm = existingWords.map(stripWordEdgePunctuation);
+  const candidateNorm = candidateWords.map(stripWordEdgePunctuation);
+
+  const maxOverlap = Math.min(existingWords.length, candidateWords.length);
+  for (let overlapLen = maxOverlap; overlapLen >= 1; overlapLen -= 1) {
+    const startIdx = existingWords.length - overlapLen;
+    let matches = true;
+    for (let i = 0; i < overlapLen; i += 1) {
+      const a = existingNorm[startIdx + i];
+      const b = candidateNorm[i];
+      if (!a || !b || a !== b) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) {
+      return candidateWords.slice(overlapLen).join(' ').trim();
+    }
+  }
+
+  return cleanCandidate;
+}
+
+/**
+ * Validates whether a non-overlapping trailing interim continuation should extend
+ * an already-finalized prefix of the same customer utterance.
+ */
+function shouldPromoteTrailingResidual(residual: string): boolean {
+  const tokens = tokenizeBargeInWords(residual);
+  if (tokens.length === 0) {
+    return false;
+  }
+  if (isPureStopCommand(residual) || /\d/.test(residual)) {
+    return true;
+  }
+  if (tokens.length === 1 && ['yes', 'no', 'haan', 'हाँ', 'नहीं'].includes(tokens[0])) {
+    return true;
+  }
+  const substantive = tokens.filter((w) => !ORPHANED_INTERIM_FILLERS.has(w));
+  return substantive.length >= 1 && (tokens.length >= 2 || substantive.join('').length >= 3);
+}
+
+/**
+ * Only promotes an unfinalized interim transcript after Chrome stops/stalls if it is clearly
+ * a complete utterance (>= 3 substantive words, >= 12 chars), an explicit stop/yes/no cue, or
+ * 3-4 digits — never lone fillers or ambiguous 2-word fragments like "Mera order".
+ */
+function shouldPromoteOrphanedInterim(text: string): boolean {
+  const tokens = tokenizeBargeInWords(text);
+  if (tokens.length === 0) {
+    return false;
+  }
+  if (isPureStopCommand(text)) {
+    return true;
+  }
+  if (
+    tokens.length === 1 &&
+    (['yes', 'no', 'haan', 'हाँ', 'नहीं'].includes(tokens[0]) || /^\d{3,4}$/.test(tokens[0]))
+  ) {
+    return true;
+  }
+  const substantive = tokens.filter((w) => !ORPHANED_INTERIM_FILLERS.has(w));
+  const nonSpaceChars = substantive.join('').length;
+  return tokens.length >= 3 && substantive.length >= 3 && nonSpaceChars >= 12;
+}
 const GOODBYE_CONTINUATION_WORDS = new Set([
   'wait',
   'ruko',
@@ -464,6 +575,7 @@ export interface RecognitionSupervisorCallbacks {
   maxRestarts?: number;
   settleMs?: number;
   maxWaitMs?: number;
+  stalledInterimMs?: number;
   nowMs?: () => number;
 }
 
@@ -495,10 +607,14 @@ export class RecognitionSupervisor {
 
   private pendingFinalParts: string[] = [];
   private lastInterimNormalized = '';
+  private lastPromotedInterimKey = '';
+  private lastPromotedResidualKey = '';
+  private promotedOverlapPending = false;
   private lastSpeechActivityAt: number | null = null;
   private utteranceStartedAt: number | null = null;
   private settleTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
   private maxWaitTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+  private stalledInterimTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
 
   constructor(callbacks: RecognitionSupervisorCallbacks) {
     this.callbacks = callbacks;
@@ -545,6 +661,9 @@ export class RecognitionSupervisor {
     this.stopArtifactWindowUntilMs = 0;
     this.consecutiveRestarts = 0;
     this.lastErrorCode = null;
+    this.lastPromotedInterimKey = '';
+    this.lastPromotedResidualKey = '';
+    this.promotedOverlapPending = false;
     this.clearUtteranceBuffer();
     this.callbacks.onMicStatus(null, false);
     if (!this.pausedForTts) {
@@ -566,6 +685,9 @@ export class RecognitionSupervisor {
       this.activeAriaUtterance = '';
       this.bargeInSourceReply = '';
       this.bargeInSeedText = '';
+      this.lastPromotedInterimKey = '';
+      this.lastPromotedResidualKey = '';
+      this.promotedOverlapPending = false;
       this.clearUtteranceBuffer();
     }
   }
@@ -626,6 +748,9 @@ export class RecognitionSupervisor {
     this.postTtsEchoGuardText = '';
     this.postTtsEchoUntilMs = 0;
     this.stopArtifactWindowUntilMs = 0;
+    this.lastPromotedInterimKey = '';
+    this.lastPromotedResidualKey = '';
+    this.promotedOverlapPending = false;
     this.clearRestartTimer();
     this.clearUtteranceBuffer();
     const current = this.instance;
@@ -686,6 +811,9 @@ export class RecognitionSupervisor {
     this.postTtsEchoGuardText = '';
     this.postTtsEchoUntilMs = 0;
     this.stopArtifactWindowUntilMs = 0;
+    this.lastPromotedInterimKey = '';
+    this.lastPromotedResidualKey = '';
+    this.promotedOverlapPending = false;
     this.clearRestartTimer();
     this.clearUtteranceBuffer();
     const current = this.instance;
@@ -716,6 +844,10 @@ export class RecognitionSupervisor {
       globalThis.clearTimeout(this.maxWaitTimer);
       this.maxWaitTimer = null;
     }
+    if (this.stalledInterimTimer !== null) {
+      globalThis.clearTimeout(this.stalledInterimTimer);
+      this.stalledInterimTimer = null;
+    }
   }
 
   private clearUtteranceBuffer() {
@@ -724,16 +856,150 @@ export class RecognitionSupervisor {
     this.lastInterimNormalized = '';
     this.lastSpeechActivityAt = null;
     this.utteranceStartedAt = null;
+    this.callbacks.onInterimTranscript('');
+  }
+
+  private scheduleStalledInterimTimer() {
+    if (this.stalledInterimTimer !== null) {
+      globalThis.clearTimeout(this.stalledInterimTimer);
+    }
+    const stalledMs = this.callbacks.stalledInterimMs ?? STALLED_INTERIM_MS;
+    if (stalledMs <= 0) {
+      return;
+    }
+    this.stalledInterimTimer = globalThis.setTimeout(() => {
+      this.stalledInterimTimer = null;
+      this.resolveOrphanedInterim();
+    }, stalledMs);
+  }
+
+  /**
+   * Resolves an unfinalized interim transcript after recognition closes or stalls:
+   * promotes only clear multi-word/command interims (deduplicated across restarts)
+   * and discards incomplete fragments/noise while always clearing stale UI text.
+   */
+  private resolveOrphanedInterim() {
+    if (
+      !this.callActive ||
+      this.pausedForTts ||
+      this.thinking ||
+      this.speakingForBargeIn ||
+      this.pendingFinalParts.length > 0 ||
+      !this.lastInterimNormalized
+    ) {
+      return;
+    }
+
+    const candidate = this.lastInterimNormalized;
+    const candidateKey = normalizeInterimKey(candidate);
+    this.lastInterimNormalized = '';
+    this.callbacks.onInterimTranscript('');
+
+    if (
+      candidateKey !== this.lastPromotedInterimKey &&
+      shouldPromoteOrphanedInterim(candidate)
+    ) {
+      this.lastPromotedInterimKey = candidateKey;
+      this.lastPromotedResidualKey = candidateKey;
+      this.promotedOverlapPending = true;
+      this.pendingFinalParts.push(candidate);
+      this.ensureMaxWaitTimer();
+      this.scheduleSettleTimer();
+      return;
+    }
+
+    this.lastSpeechActivityAt = null;
+    this.utteranceStartedAt = null;
+  }
+
+  private getTrailingInterimResidual(candidate: string): string {
+    if (this.pendingFinalParts.length === 0) {
+      return candidate.trim();
+    }
+    return extractTrailingOverlapResidual(this.pendingFinalParts.join(' '), candidate);
+  }
+
+  private isEchoCandidate(text: string): boolean {
+    return (
+      this.now() <= this.postTtsEchoUntilMs &&
+      (isPostTtsTailEcho(text, this.postTtsEchoGuardText) ||
+        isPostTtsNoiseOrSingleEchoToken(text, this.postTtsEchoGuardText))
+    );
+  }
+
+  private hasMeaningfulTrailingInterim(): boolean {
+    if (this.pendingFinalParts.length === 0 || !this.lastInterimNormalized) {
+      return false;
+    }
+    const residual = this.getTrailingInterimResidual(this.lastInterimNormalized);
+    return (
+      Boolean(residual) &&
+      !this.isEchoCandidate(residual) &&
+      shouldPromoteTrailingResidual(residual)
+    );
+  }
+
+  /**
+   * Preserves meaningful unfinalized trailing words when Chrome closes recognition
+   * right after an earlier partial `isFinal` chunk, removing any overlapping prefix.
+   */
+  private resolveTrailingInterimOnEnd(): boolean {
+    if (
+      !this.callActive ||
+      this.pausedForTts ||
+      this.thinking ||
+      this.speakingForBargeIn ||
+      this.pendingFinalParts.length === 0 ||
+      !this.lastInterimNormalized
+    ) {
+      return false;
+    }
+
+    const candidate = this.lastInterimNormalized;
+    const candidateKey = normalizeInterimKey(candidate);
+    const residual = this.getTrailingInterimResidual(candidate);
+    const residualKey = normalizeInterimKey(residual);
+    this.lastInterimNormalized = '';
+    this.callbacks.onInterimTranscript('');
+
+    if (
+      !residual ||
+      this.isEchoCandidate(residual) ||
+      (this.lastPromotedInterimKey &&
+        (candidateKey === this.lastPromotedInterimKey ||
+          residualKey === this.lastPromotedInterimKey ||
+          residualKey === this.lastPromotedResidualKey)) ||
+      !shouldPromoteTrailingResidual(residual)
+    ) {
+      return false;
+    }
+
+    this.lastPromotedInterimKey = candidateKey;
+    this.lastPromotedResidualKey = residualKey;
+    this.promotedOverlapPending = true;
+    this.pendingFinalParts.push(residual);
+    this.ensureMaxWaitTimer();
+    this.scheduleSettleTimer();
+    return true;
   }
 
   private scheduleSettleTimer() {
     if (this.settleTimer !== null) {
       globalThis.clearTimeout(this.settleTimer);
     }
-    const settleMs = this.callbacks.settleMs ?? UTTERANCE_SETTLE_MS;
+    const baseSettleMs = this.callbacks.settleMs ?? UTTERANCE_SETTLE_MS;
+    const maxWaitMs = this.callbacks.maxWaitMs ?? UTTERANCE_MAX_WAIT_MS;
+    // Keep 500 ms settle for complete finals; hold slightly longer only when active
+    // non-filler interim speech is still trailing behind a partial final chunk.
+    const settleMs = this.hasMeaningfulTrailingInterim()
+      ? Math.min(
+          maxWaitMs,
+          Math.max(baseSettleMs, Math.min(Math.round(baseSettleMs * 1.6), baseSettleMs + 400)),
+        )
+      : baseSettleMs;
     this.settleTimer = globalThis.setTimeout(() => {
       this.settleTimer = null;
-      this.flushBufferedUtterance();
+      this.flushBufferedUtterance({ mergeTrailingInterim: true });
     }, settleMs);
   }
 
@@ -744,18 +1010,38 @@ export class RecognitionSupervisor {
     const maxWaitMs = this.callbacks.maxWaitMs ?? UTTERANCE_MAX_WAIT_MS;
     this.maxWaitTimer = globalThis.setTimeout(() => {
       this.maxWaitTimer = null;
-      this.flushBufferedUtterance();
+      this.flushBufferedUtterance({ mergeTrailingInterim: false });
     }, maxWaitMs);
   }
 
-  private flushBufferedUtterance() {
+  private flushBufferedUtterance(options?: { mergeTrailingInterim?: boolean }) {
     this.clearUtteranceTimers();
     if (!this.callActive || this.pausedForTts) {
       this.pendingFinalParts = [];
       this.lastInterimNormalized = '';
       this.lastSpeechActivityAt = null;
       this.utteranceStartedAt = null;
+      this.callbacks.onInterimTranscript('');
       return;
+    }
+
+    if (
+      options?.mergeTrailingInterim &&
+      this.pendingFinalParts.length > 0 &&
+      this.lastInterimNormalized
+    ) {
+      const candidate = this.lastInterimNormalized;
+      const residual = this.getTrailingInterimResidual(candidate);
+      if (
+        residual &&
+        !this.isEchoCandidate(residual) &&
+        shouldPromoteTrailingResidual(residual)
+      ) {
+        this.lastPromotedInterimKey = normalizeInterimKey(candidate);
+        this.lastPromotedResidualKey = normalizeInterimKey(residual);
+        this.promotedOverlapPending = true;
+        this.pendingFinalParts.push(residual);
+      }
     }
 
     const combined = this.pendingFinalParts.join(' ').replace(/\s+/g, ' ').trim();
@@ -764,6 +1050,7 @@ export class RecognitionSupervisor {
     this.lastInterimNormalized = '';
     this.lastSpeechActivityAt = null;
     this.utteranceStartedAt = null;
+    this.callbacks.onInterimTranscript('');
 
     if (!combined) {
       return;
@@ -836,7 +1123,25 @@ export class RecognitionSupervisor {
         }
 
         const normalizedDisplay = displayText.trim();
-        if (normalizedDisplay && normalizedDisplay !== this.lastInterimNormalized) {
+        if (!normalizedDisplay) {
+          this.lastInterimNormalized = '';
+          if (this.stalledInterimTimer !== null) {
+            globalThis.clearTimeout(this.stalledInterimTimer);
+            this.stalledInterimTimer = null;
+          }
+          this.callbacks.onInterimTranscript(displayText);
+          return;
+        }
+
+        if (normalizedDisplay !== this.lastInterimNormalized) {
+          const normalizedKey = normalizeInterimKey(normalizedDisplay);
+          if (
+            this.lastPromotedInterimKey &&
+            (normalizedKey === this.lastPromotedInterimKey ||
+              normalizedKey === this.lastPromotedResidualKey)
+          ) {
+            return;
+          }
           const t = this.now();
           this.lastInterimNormalized = normalizedDisplay;
           this.utteranceStartedAt ??= t;
@@ -847,7 +1152,11 @@ export class RecognitionSupervisor {
             this.callbacks.onSpeechActivity?.();
           }
           if (this.pendingFinalParts.length > 0) {
-            this.scheduleSettleTimer();
+            if (this.hasMeaningfulTrailingInterim()) {
+              this.scheduleSettleTimer();
+            }
+          } else {
+            this.scheduleStalledInterimTimer();
           }
         }
         this.callbacks.onInterimTranscript(displayText);
@@ -914,6 +1223,42 @@ export class RecognitionSupervisor {
           }
         }
 
+        if (this.stalledInterimTimer !== null) {
+          globalThis.clearTimeout(this.stalledInterimTimer);
+          this.stalledInterimTimer = null;
+        }
+        const finalKey = normalizeInterimKey(finalSegment);
+        if (
+          this.lastPromotedInterimKey &&
+          (finalKey === this.lastPromotedInterimKey || finalKey === this.lastPromotedResidualKey)
+        ) {
+          this.lastPromotedInterimKey = '';
+          this.lastPromotedResidualKey = '';
+          this.promotedOverlapPending = false;
+          this.lastInterimNormalized = '';
+          this.callbacks.onInterimTranscript('');
+          return;
+        }
+
+        let segmentToAppend = finalSegment;
+        if (this.promotedOverlapPending && this.pendingFinalParts.length > 0) {
+          segmentToAppend = extractTrailingOverlapResidual(
+            this.pendingFinalParts.join(' '),
+            finalSegment,
+          );
+          if (!segmentToAppend) {
+            this.lastPromotedInterimKey = '';
+            this.lastPromotedResidualKey = '';
+            this.promotedOverlapPending = false;
+            this.lastInterimNormalized = '';
+            this.callbacks.onInterimTranscript('');
+            return;
+          }
+        }
+        this.lastPromotedInterimKey = '';
+        this.lastPromotedResidualKey = '';
+        this.promotedOverlapPending = false;
+
         const t = this.now();
         this.consecutiveRestarts = 0;
         this.lastErrorCode = null;
@@ -930,7 +1275,7 @@ export class RecognitionSupervisor {
           this.lastSpeechActivityAt = t;
         }
         this.lastInterimNormalized = '';
-        this.pendingFinalParts.push(finalSegment);
+        this.pendingFinalParts.push(segmentToAppend);
         this.ensureMaxWaitTimer();
         this.scheduleSettleTimer();
       },
@@ -974,8 +1319,14 @@ export class RecognitionSupervisor {
           this.pendingFinalParts.push(this.bargeInSeedText);
           this.bargeInSeedText = '';
           this.bargeInSourceReply = '';
+          this.lastInterimNormalized = '';
+          this.callbacks.onInterimTranscript('');
           this.ensureMaxWaitTimer();
           this.scheduleSettleTimer();
+        } else if (this.pendingFinalParts.length === 0 && this.lastInterimNormalized) {
+          this.resolveOrphanedInterim();
+        } else if (this.pendingFinalParts.length > 0 && this.lastInterimNormalized) {
+          this.resolveTrailingInterimOnEnd();
         }
 
         // Clear timestamps if idle so no stale timestamp survives into a future turn.
@@ -1097,6 +1448,7 @@ export interface VoiceConversationCallbacks {
   getLocallyCancelledOrderIds?: () => string[];
   onOrderCancelled?: (orderId: string) => void;
   getVoiceSettings?: () => VoiceSettings;
+  onAutoDetectLanguageChange?: (language: SupportedReplyLanguage) => void;
 }
 
 /**
@@ -1894,6 +2246,10 @@ export class VoiceConversationController {
         }
         if (this.cb.supervisor.isRecognitionRunning()) {
           this.cb.onStatusChange('Listening');
+          const liveLang = (this.cb.getVoiceSettings?.() ?? DEFAULT_VOICE_SETTINGS).language;
+          if (liveLang === 'Auto-detect') {
+            this.cb.onAutoDetectLanguageChange?.(this.detectedLanguage);
+          }
           this.armSilenceTimerIfListening();
         } else {
           this.scheduleResume(myGen);

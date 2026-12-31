@@ -7,6 +7,7 @@ import {
 } from '../call/callState.ts';
 import {
   RecognitionSupervisor,
+  resolveInitialSttLang,
   UTTERANCE_SETTLE_MS,
   VoiceConversationController,
   type ConversationMessage,
@@ -85,6 +86,7 @@ export function CallPanel({
     (
       chunkText: string,
       voice: SpeechSynthesisVoice,
+      rate: number,
       handlers: {
         onStart: () => void;
         onEnd: () => void;
@@ -94,7 +96,7 @@ export function CallPanel({
       const utterance = new SpeechSynthesisUtterance(chunkText);
       utterance.voice = voice;
       utterance.lang = voice.lang;
-      utterance.rate = clampSpeechSpeed(voiceSettingsRef.current.speed);
+      utterance.rate = clampSpeechSpeed(rate);
       activeUtterancesRef.current.add(utterance);
       const release = () => {
         activeUtterancesRef.current.delete(utterance);
@@ -317,7 +319,7 @@ export function CallPanel({
               window.speechSynthesis.cancel();
               cancelledPriorQueue = true;
             }
-            speakUtteranceSafely(chunkText, chosenVoice, handlers);
+            speakUtteranceSafely(chunkText, chosenVoice, activeRate, handlers);
           },
           cancel: () => {
             activeUtterancesRef.current.clear();
@@ -359,6 +361,15 @@ export function CallPanel({
         setOrderState({ orders: saved.orders, storageWarning: saved.storageWarning });
       },
       getVoiceSettings: () => voiceSettingsRef.current,
+      onAutoDetectLanguageChange: (detectedLang) => {
+        const nextMicLang: 'en-IN' | 'hi-IN' =
+          detectedLang === 'Hindi' || detectedLang === 'Hinglish' ? 'hi-IN' : 'en-IN';
+        if (activeSttLangRef.current !== nextMicLang) {
+          activeSttLangRef.current = nextMicLang;
+          setActiveSttLang(nextMicLang);
+          supervisorRef.current?.switchRecognitionLanguage();
+        }
+      },
       onAutoEndCall: () => {
         autoEndRef.current();
       },
@@ -450,8 +461,7 @@ export function CallPanel({
       })
       .then((outcome) => {
         if (outcome.started) {
-          const initialLang: 'en-IN' | 'hi-IN' =
-            voiceSettingsRef.current.language === 'Hindi' ? 'hi-IN' : 'en-IN';
+          const initialLang = resolveInitialSttLang(voiceSettingsRef.current.language);
           activeSttLangRef.current = initialLang;
           setActiveSttLang(initialLang);
           controllerRef.current?.startSession();
@@ -540,7 +550,7 @@ export function CallPanel({
         speakChunk: (chunkText, handlers) => {
           activeUtterancesRef.current.clear();
           window.speechSynthesis.cancel();
-          speakUtteranceSafely(chunkText, matched, handlers);
+          speakUtteranceSafely(chunkText, matched, previewRate, handlers);
         },
         cancel: () => {
           activeUtterancesRef.current.clear();
@@ -596,9 +606,9 @@ export function CallPanel({
           <h2>Aria — Aura Skincare Voice Support</h2>
           <p className="muted">
             Click Start Call and speak naturally. Language mic mode ({voiceSettings.language} →{' '}
-            {voiceSettings.language === 'Hindi' ? 'hi-IN' : 'en-IN'}) starts per call (use Mic
-            toggle to flip EN/HI mid-call); barge-in lets you interrupt Aria while filtering brief
-            noise and speaker echo.
+            {resolveInitialSttLang(voiceSettings.language)}) starts per call (use Mic toggle to
+            flip EN/HI mid-call); barge-in lets you interrupt Aria while filtering brief noise and
+            speaker echo.
           </p>
         </div>
 

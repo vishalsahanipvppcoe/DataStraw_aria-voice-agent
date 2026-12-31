@@ -11,8 +11,10 @@ import {
   capConversationHistory,
   coalesceSpeechChunks,
   computeWatchdogMs,
+  extractTrailingOverlapResidual,
   isExplicitCustomerGoodbye,
   requestChatReply,
+  resolveInitialSttLang,
   speakWithWatchdog,
   type RecognitionInstanceLike,
   type RecognitionSupervisorCallbacks,
@@ -415,7 +417,7 @@ test('After a failed /api/chat reply, call remains active and resumes Listening 
 });
 
 test('Utterance settle buffer combines paused chunks, ignores duplicate noise, and honors maxWaitMs', async () => {
-  assert.strictEqual(UTTERANCE_SETTLE_MS, 700);
+  assert.strictEqual(UTTERANCE_SETTLE_MS, 500);
   assert.strictEqual(UTTERANCE_MAX_WAIT_MS, 6000);
 
   let latestHandlers: {
@@ -2073,10 +2075,259 @@ test('Speed sweep 0.7x to 1.3x applies exact rate mid-call across every reply an
     await new Promise((r) => setTimeout(r, 15));
   }
 
+  assert.strictEqual(
+    recordedRates.map((r) => r.speedAtSpeak).length,
+    5,
+  );
   assert.deepStrictEqual(
     recordedRates.map((r) => r.speedAtSpeak),
     [1.1, 0.7, 0.9, 1.1, 1.3],
   );
   assert.ok(computeWatchdogMs('A'.repeat(120), 0.7) > computeWatchdogMs('A'.repeat(120), 1.3));
   controller.endSession();
+});
+
+test('Auto-detect triggers onAutoDetectLanguageChange strictly when returning to Listening after Hindi reply', async () => {
+  const autoLangEvents: string[] = [];
+
+  const supervisor = new RecognitionSupervisor({
+    createRecognition: (h) => ({
+      start: () => h.onStart(),
+      stop: () => h.onEnd(),
+      abort: () => undefined,
+    }),
+    onListeningChange: () => undefined,
+    onFinalTranscript: () => undefined,
+    onInterimTranscript: () => undefined,
+    onMicStatus: () => undefined,
+  });
+
+  const controller = new VoiceConversationController({
+    supervisor,
+    resumeDelayMs: 5,
+    getVoiceSettings: () => ({
+      speed: 1.1,
+      tone: 'Friendly',
+      replyLength: 'Short',
+      language: 'Auto-detect',
+      preferredVoiceName: '',
+      customInstructions: '',
+    }),
+    getTtsDriverForText: () => ({
+      rate: 1.1,
+      warning: null,
+      driver: {
+        speakChunk: (_text, h) => {
+          h.onStart();
+          h.onEnd();
+        },
+        cancel: () => undefined,
+      },
+    }),
+    fetchImpl: async () =>
+      Response.json({
+        ok: true,
+        reply: 'आपका ऑर्डर प्रोसेसिंग में है।',
+        detectedLanguage: 'Hindi',
+        model: 'gemini-3.1-flash-lite',
+        fallbackUsed: false,
+        serverLatencyMs: 25,
+      }),
+    onAutoDetectLanguageChange: (lang) => {
+      autoLangEvents.push(lang);
+    },
+    onStatusChange: () => undefined,
+    onMessagesChange: () => undefined,
+    onError: () => undefined,
+    onWarning: () => undefined,
+    onLatencyUpdate: () => undefined,
+  });
+
+  controller.startSession();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepStrictEqual(autoLangEvents, ['English']);
+
+  await controller.handleFinalTranscript('मेरा ऑर्डर कहाँ है', 100);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(autoLangEvents[autoLangEvents.length - 1], 'Hindi');
+  controller.endSession();
+});
+
+test('Orphaned interim handling rejects noise and 2-word fragments, clears stale UI, recovers substantive speech without duplicates across restarts, and keeps final path intact', async () => {
+  let latestHandlers: {
+    onStart: () => void;
+    onFinalTranscript: (transcript: string) => void;
+    onInterimTranscript: (transcript: string) => void;
+    onEnd: () => void;
+  } | null = null;
+  const flushed: string[] = [];
+  const interimHistory: string[] = [];
+
+  const supervisor = new RecognitionSupervisor({
+    restartDelayMs: 5,
+    settleMs: 15,
+    maxWaitMs: 60,
+    stalledInterimMs: 40,
+    createRecognition: (h) => {
+      latestHandlers = h;
+      return {
+        start: () => h.onStart(),
+        stop: () => h.onEnd(),
+        abort: () => undefined,
+      };
+    },
+    onListeningChange: () => undefined,
+    onFinalTranscript: (text) => flushed.push(text),
+    onInterimTranscript: (text) => interimHistory.push(text),
+    onMicStatus: () => undefined,
+  });
+
+  supervisor.startCallListening();
+
+  // 1. Single-word filler / noise interim -> NOT submitted, cleared cleanly on stalled timeout & onEnd
+  latestHandlers!.onInterimTranscript('uh');
+  await new Promise((r) => setTimeout(r, 55));
+  assert.strictEqual(flushed.length, 0);
+  assert.strictEqual(interimHistory[interimHistory.length - 1], '');
+
+  // 2. Incomplete 2-word fragment "Mera order" -> NOT promoted when onEnd fires; UI display cleared cleanly
+  latestHandlers!.onInterimTranscript('Mera order');
+  latestHandlers!.onEnd();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.strictEqual(flushed.length, 0);
+  assert.strictEqual(interimHistory[interimHistory.length - 1], '');
+
+  // 3. Substantive >= 3-word phrase promoted cleanly on premature onEnd, cleared from UI, and NOT duplicated across restart/late identical events
+  latestHandlers!.onInterimTranscript('Where is my order 103');
+  latestHandlers!.onEnd();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepStrictEqual(flushed, ['Where is my order 103']);
+  assert.strictEqual(interimHistory[interimHistory.length - 1], '');
+
+  // Restarted instance repeating same phrase (either interim or delayed final before turn transition) must NOT duplicate
+  latestHandlers!.onInterimTranscript('Where is my order 103');
+  latestHandlers!.onEnd();
+  latestHandlers!.onFinalTranscript('Where is my order 103');
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepStrictEqual(flushed, ['Where is my order 103']);
+
+  // Next turn (after setThinking cycle) normal finalized path works identically for both 2-word and full phrases
+  supervisor.setThinking(true);
+  supervisor.setThinking(false);
+  latestHandlers!.onFinalTranscript('Mera order');
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepStrictEqual(flushed, ['Where is my order 103', 'Mera order']);
+
+  supervisor.stopAll();
+});
+
+test('resolveInitialSttLang starts Hinglish and Hindi in hi-IN while keeping English and Auto-detect in en-IN', () => {
+  assert.strictEqual(resolveInitialSttLang('Hinglish'), 'hi-IN');
+  assert.strictEqual(resolveInitialSttLang('Hindi'), 'hi-IN');
+  assert.strictEqual(resolveInitialSttLang('English'), 'en-IN');
+  assert.strictEqual(resolveInitialSttLang('Auto-detect'), 'en-IN');
+});
+
+test('extractTrailingOverlapResidual removes boundary overlap without stripping non-overlapping speech', () => {
+  assert.strictEqual(
+    extractTrailingOverlapResidual('Mera order', 'Mera order kaha hai'),
+    'kaha hai',
+  );
+  assert.strictEqual(
+    extractTrailingOverlapResidual('Mera order', 'order kaha hai?'),
+    'kaha hai?',
+  );
+  assert.strictEqual(
+    extractTrailingOverlapResidual('Mera order', 'Mera order'),
+    '',
+  );
+  assert.strictEqual(
+    extractTrailingOverlapResidual('Check my order', '105 please'),
+    '105 please',
+  );
+});
+
+test('Partial isFinal defers while trailing interim is active and merges overlap cleanly on settle or onEnd without duplicate submissions', async () => {
+  let latestHandlers: {
+    onStart: () => void;
+    onFinalTranscript: (transcript: string) => void;
+    onInterimTranscript: (transcript: string) => void;
+    onEnd: () => void;
+  } | null = null;
+  const flushed: string[] = [];
+  const interimHistory: string[] = [];
+
+  const supervisor = new RecognitionSupervisor({
+    restartDelayMs: 5,
+    settleMs: 30,
+    maxWaitMs: 300,
+    stalledInterimMs: 100,
+    createRecognition: (h) => {
+      latestHandlers = h;
+      return {
+        start: () => h.onStart(),
+        stop: () => h.onEnd(),
+        abort: () => undefined,
+      };
+    },
+    onListeningChange: () => undefined,
+    onFinalTranscript: (text) => flushed.push(text),
+    onInterimTranscript: (text) => interimHistory.push(text),
+    onMicStatus: () => undefined,
+  });
+
+  supervisor.startCallListening();
+
+  // Case 1 (isFinal + trailing interim + late isFinal completion):
+  // Chrome finalizes "Mera order" early while user is still finishing "kaha hai?"
+  latestHandlers!.onFinalTranscript('Mera order');
+  latestHandlers!.onInterimTranscript('Mera order kaha');
+  // At 35 ms (> normal settleMs 30 ms), premature submission must be deferred because interim is active
+  await new Promise((r) => setTimeout(r, 35));
+  assert.strictEqual(flushed.length, 0);
+
+  latestHandlers!.onFinalTranscript('kaha hai?');
+  await new Promise((r) => setTimeout(r, 45));
+  assert.deepStrictEqual(flushed, ['Mera order kaha hai?']);
+
+  // Case 2 (isFinal + trailing cumulative interim + premature onEnd + restart duplicate suppression):
+  supervisor.setThinking(true);
+  supervisor.setThinking(false);
+  latestHandlers!.onFinalTranscript('Mera order');
+  latestHandlers!.onInterimTranscript('Mera order kaha hai');
+  latestHandlers!.onEnd();
+
+  // Wait past restart (5 ms) and verify restarted instance repeating full phrase does NOT duplicate
+  await new Promise((r) => setTimeout(r, 15));
+  latestHandlers!.onInterimTranscript('Mera order kaha hai');
+  latestHandlers!.onFinalTranscript('kaha hai');
+  await new Promise((r) => setTimeout(r, 45));
+  assert.deepStrictEqual(flushed, ['Mera order kaha hai?', 'Mera order kaha hai']);
+  assert.strictEqual(interimHistory[interimHistory.length - 1], '');
+
+  // Case 3 (isFinal + trailing filler noise does not stall or pollute, and unfinalized substantive trailing merges on settle fallback):
+  supervisor.setThinking(true);
+  supervisor.setThinking(false);
+  latestHandlers!.onFinalTranscript('Order 105');
+  latestHandlers!.onInterimTranscript('uh');
+  await new Promise((r) => setTimeout(r, 45));
+  assert.deepStrictEqual(flushed, [
+    'Mera order kaha hai?',
+    'Mera order kaha hai',
+    'Order 105',
+  ]);
+
+  supervisor.setThinking(true);
+  supervisor.setThinking(false);
+  latestHandlers!.onFinalTranscript('Mera order');
+  latestHandlers!.onInterimTranscript('Mera order kab milega');
+  await new Promise((r) => setTimeout(r, 70));
+  assert.deepStrictEqual(flushed, [
+    'Mera order kaha hai?',
+    'Mera order kaha hai',
+    'Order 105',
+    'Mera order kab milega',
+  ]);
+
+  supervisor.stopAll();
 });

@@ -130,6 +130,111 @@ export function normalizeEchoStem(word: string): string {
   return stemmed;
 }
 
+const DEVANAGARI_CHAR_RE = /[\u0900-\u097F]/u;
+
+const DEVANAGARI_CONSONANT_ASCII: Record<string, string> = {
+  क: 'k', ख: 'k', ग: 'g', घ: 'g', ङ: 'n',
+  च: 'c', छ: 'c', ज: 'j', झ: 'j', ञ: 'n',
+  ट: 't', ठ: 't', ड: 'd', ढ: 'd', ण: 'n',
+  त: 't', थ: 't', द: 'd', ध: 'd', न: 'n',
+  प: 'p', फ: 'p', ब: 'b', भ: 'b', म: 'm',
+  य: 'y', र: 'r', ल: 'l', व: 'v',
+  श: 's', ष: 's', स: 's', ह: 'h',
+};
+
+const DEVANAGARI_VOWEL_ASCII: Record<string, string> = {
+  अ: 'a', आ: 'a', ऑ: 'o', इ: 'i', ई: 'i', उ: 'u', ऊ: 'u',
+  ए: 'e', ऐ: 'e', ओ: 'o', औ: 'o', ऋ: 'r',
+  'ा': 'a', 'ॉ': 'o', 'ि': 'i', 'ी': 'i', 'ु': 'u', 'ू': 'u',
+  'े': 'e', 'ै': 'e', 'ो': 'o', 'ौ': 'o', 'ृ': 'r',
+};
+
+const DEVANAGARI_VOWEL_MARKS = 'ाॉिीुूेैोौृ';
+const DEVANAGARI_HALANT = '्';
+
+function transliterateWordForEcho(word: string): string {
+  const chars = [...word.replace(/[\u093C\u0902\u0901]/g, '')];
+  return chars
+    .map((ch, idx) => {
+      const consonant = DEVANAGARI_CONSONANT_ASCII[ch];
+      if (consonant) {
+        const next = chars[idx + 1];
+        const hasVowelOrStop =
+          next === undefined || next === DEVANAGARI_HALANT || DEVANAGARI_VOWEL_MARKS.includes(next);
+        const keepInherentSchwa = idx === 0 || idx === chars.length - 2;
+        return hasVowelOrStop || !keepInherentSchwa ? consonant : `${consonant}a`;
+      }
+      if (ch === DEVANAGARI_HALANT) {
+        return '';
+      }
+      return DEVANAGARI_VOWEL_ASCII[ch] ?? ch;
+    })
+    .join('');
+}
+
+/**
+ * Coarse phonetic key strictly used for cross-script (Devanagari <-> Latin) echo comparisons.
+ * Never applied to short tokens, digits, yes/no/haan, or stop words.
+ */
+function toCrossScriptPhoneticKey(word: string): string {
+  const base = DEVANAGARI_CHAR_RE.test(word) ? transliterateWordForEcho(word) : word;
+  return base
+    .toLowerCase()
+    .replace(/(?:ph|f)/g, 'p')
+    .replace(/(?:sh|ch|ck)/g, (m) => (m === 'ck' ? 'k' : 'c'))
+    .replace(/([bcdfgjklmnpqrstvwxyz])h/g, '$1')
+    .replace(/oo|ou|au|ow|o/g, 'u')
+    .replace(/ee|ea|ie|ei|ai|ey|e|i/g, 'a')
+    .replace(/w/g, 'v')
+    .replace(/z/g, 'j')
+    .replace(/q/g, 'k')
+    .replace(/x/g, 'ks')
+    .replace(/(.)\1+/g, '$1');
+}
+
+function isProtectedFromPhoneticEcho(token: string): boolean {
+  const minRawLen = DEVANAGARI_CHAR_RE.test(token) ? 2 : 3;
+  return (
+    token.length < minRawLen ||
+    /\d/.test(token) ||
+    isStopToken(token) ||
+    token === 'yes' ||
+    token === 'no' ||
+    token === 'haan' ||
+    token === 'हाँ' ||
+    token === 'नहीं'
+  );
+}
+
+function crossScriptEchoMatch(
+  heardToken: string,
+  ariaSet: ReadonlySet<string>,
+  ariaStems: ReadonlySet<string>,
+  ariaPhonetics: ReadonlySet<string>,
+): boolean {
+  if (ariaSet.has(heardToken) || ariaStems.has(normalizeEchoStem(heardToken))) {
+    return true;
+  }
+  if (!DEVANAGARI_CHAR_RE.test(heardToken) || isProtectedFromPhoneticEcho(heardToken)) {
+    return false;
+  }
+  const key = toCrossScriptPhoneticKey(heardToken);
+  return key.length >= 3 && ariaPhonetics.has(key);
+}
+
+function buildAriaPhoneticSet(ariaTokens: readonly string[]): Set<string> {
+  const set = new Set<string>();
+  for (const token of ariaTokens) {
+    if (!isProtectedFromPhoneticEcho(token)) {
+      const key = toCrossScriptPhoneticKey(token);
+      if (key.length >= 3) {
+        set.add(key);
+      }
+    }
+  }
+  return set;
+}
+
 function findEchoMask(heardTokens: readonly string[], ariaTokens: readonly string[]): boolean[] {
   const mask = heardTokens.map(() => false);
   if (heardTokens.length === 0 || ariaTokens.length === 0) {
@@ -138,10 +243,18 @@ function findEchoMask(heardTokens: readonly string[], ariaTokens: readonly strin
 
   const heardStems = heardTokens.map(normalizeEchoStem);
   const ariaStems = ariaTokens.map(normalizeEchoStem);
+  const ariaSet = new Set(ariaTokens);
   const ariaStemSet = new Set(ariaStems);
+  const ariaPhonetics = buildAriaPhoneticSet(ariaTokens);
   const ariaBigrams = new Set<string>();
+  const ariaPhoneticBigrams = new Set<string>();
   for (let i = 0; i < ariaStems.length - 1; i += 1) {
     ariaBigrams.add(`${ariaStems[i]}\0${ariaStems[i + 1]}`);
+    const p1 = toCrossScriptPhoneticKey(ariaTokens[i]);
+    const p2 = toCrossScriptPhoneticKey(ariaTokens[i + 1]);
+    if (p1 && p2) {
+      ariaPhoneticBigrams.add(`${p1}\0${p2}`);
+    }
   }
 
   // Mark contiguous 2+ word sequences spoken by Aria anywhere in the transcript.
@@ -149,12 +262,27 @@ function findEchoMask(heardTokens: readonly string[], ariaTokens: readonly strin
     if (ariaBigrams.has(`${heardStems[i]}\0${heardStems[i + 1]}`)) {
       mask[i] = true;
       mask[i + 1] = true;
+      continue;
+    }
+    const h1 = heardTokens[i];
+    const h2 = heardTokens[i + 1];
+    if (
+      (DEVANAGARI_CHAR_RE.test(h1) || DEVANAGARI_CHAR_RE.test(h2)) &&
+      !isProtectedFromPhoneticEcho(h1) &&
+      !isProtectedFromPhoneticEcho(h2)
+    ) {
+      const kp1 = toCrossScriptPhoneticKey(h1);
+      const kp2 = toCrossScriptPhoneticKey(h2);
+      if (kp1 && kp2 && ariaPhoneticBigrams.has(`${kp1}\0${kp2}`)) {
+        mask[i] = true;
+        mask[i + 1] = true;
+      }
     }
   }
 
   // Mark leading single echoed tokens before the customer's first fresh word.
   for (let i = 0; i < heardStems.length; i += 1) {
-    if (ariaStemSet.has(heardStems[i])) {
+    if (crossScriptEchoMatch(heardTokens[i], ariaSet, ariaStemSet, ariaPhonetics)) {
       mask[i] = true;
     } else {
       break;
@@ -211,11 +339,15 @@ export function interruption(heard: string, reply: string): string | null {
 
   // Noise & false-positive safeguard for non-cue speech: ignore filler noise and require >= 3 substantive words,
   // while rejecting near-echo transcripts caused when a misheard word breaks contiguous bigrams.
+  const ariaSet = new Set(ariaTokens);
   const ariaStemSet = new Set(ariaTokens.map(normalizeEchoStem));
+  const ariaPhonetics = buildAriaPhoneticSet(ariaTokens);
   const substantive = residual.filter(
     (w) => !HESITATION_NOISE_WORDS.has(w) && w !== 'hello' && w !== 'aria',
   );
-  const novelSubstantive = substantive.filter((w) => !ariaStemSet.has(normalizeEchoStem(w)));
+  const novelSubstantive = substantive.filter(
+    (w) => !crossScriptEchoMatch(w, ariaSet, ariaStemSet, ariaPhonetics),
+  );
   const nonSpaceChars = substantive.join('').length;
   const hasIntentWord = substantive.some((w) => CUSTOMER_INTENT_OR_QUESTION_WORDS.has(w));
   if (
@@ -319,12 +451,13 @@ export function isPostTtsTailEcho(
   }
   const ariaSet = new Set(ariaTokens);
   const ariaStems = new Set(ariaTokens.map(normalizeEchoStem));
+  const ariaPhonetics = buildAriaPhoneticSet(ariaTokens);
 
   let matchedCount = 0;
   let longestMatchedLen = 0;
   const novelTokens: string[] = [];
   for (const token of tokens) {
-    if (ariaSet.has(token) || ariaStems.has(normalizeEchoStem(token))) {
+    if (crossScriptEchoMatch(token, ariaSet, ariaStems, ariaPhonetics)) {
       matchedCount += 1;
       if (token.length > longestMatchedLen) {
         longestMatchedLen = token.length;

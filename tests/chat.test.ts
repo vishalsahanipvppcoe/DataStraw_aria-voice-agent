@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  BACKUP_HEDGE_DELAY_MS,
   BACKUP_MODEL,
   BACKUP_TIMEOUT_MS,
   MAX_HISTORY_TURNS,
@@ -1004,4 +1005,198 @@ test('Task 7.2 session rate limiter returns 429 cleanly after cap and resets aft
   assert.strictEqual(recoveredRes.httpStatus, 200);
   assert.strictEqual(fetchCalls, 3);
   resetRateLimitBuckets();
+});
+
+test('Delayed parallel backup hedge launches only when primary exceeds BACKUP_HEDGE_DELAY_MS, aborts loser, and executes tools once', async () => {
+  assert.strictEqual(BACKUP_HEDGE_DELAY_MS, 1200);
+
+  // 1. Fast primary (< hedge delay) NEVER launches backup model (saves free-tier RPM)
+  const fastModels: string[] = [];
+  const fastRes = await handleChatRequest({
+    rawBody: { message: 'What is shipping cost?' },
+    apiKey: 'test-key',
+    backupHedgeDelayMs: 60,
+    fetchImpl: async (input) => {
+      fastModels.push(String(input));
+      return Response.json({
+        candidates: [{ content: { parts: [{ text: 'Shipping is free at ₹499 or more.' }] } }],
+      });
+    },
+  });
+  assert.strictEqual(fastRes.httpStatus, 200);
+  assert.strictEqual(fastModels.length, 1);
+  assert.ok(fastModels[0].includes(PRIMARY_MODEL));
+
+  // 2. Slow primary triggers backup hedge; backup wins and aborts slow primary; tool executes strictly once
+  const abortedSignals: Array<{ model: string; aborted: boolean }> = [];
+  let toolExecCount = 0;
+
+  const slowPrimaryFastBackup: typeof fetch = async (input, init) => {
+    const url = String(input);
+    const signal = init?.signal;
+
+    if (url.includes(PRIMARY_MODEL)) {
+      const entry = { model: PRIMARY_MODEL, aborted: signal?.aborted ?? false };
+      abortedSignals.push(entry);
+      return await new Promise<Response>((resolve, reject) => {
+        const t = setTimeout(() => {
+          resolve(
+            Response.json({
+              candidates: [{ content: { parts: [{ text: 'Slow primary text' }] } }],
+            }),
+          );
+        }, 300);
+        signal?.addEventListener(
+          'abort',
+          () => {
+            entry.aborted = true;
+            clearTimeout(t);
+            const err = new Error('Aborted');
+            err.name = 'AbortError';
+            reject(err);
+          },
+          { once: true },
+        );
+      });
+    }
+
+    toolExecCount += 1;
+    return Response.json({
+      candidates: [
+        {
+          content: {
+            role: 'model',
+            parts: [{ functionCall: { name: 'cancel_order', args: { order_id: 'ORD-103' } } }],
+          },
+        },
+      ],
+    });
+  };
+
+  const verifiedToken = signSessionToken(
+    { callSessionId: 'call-hedge', verifiedOrderId: 'ORD-103', failedAttempts: 0 },
+    'test-key',
+    Date.now(),
+  );
+
+  const hedgedRes = await handleChatRequest({
+    rawBody: {
+      message: 'Please cancel ORD-103',
+      callSessionId: 'call-hedge',
+      sessionToken: verifiedToken,
+    },
+    apiKey: 'test-key',
+    backupHedgeDelayMs: 20,
+    fetchImpl: slowPrimaryFastBackup,
+  });
+
+  assert.strictEqual(hedgedRes.httpStatus, 200);
+  assert.strictEqual(toolExecCount, 1);
+  assert.strictEqual(abortedSignals.length, 1);
+  assert.strictEqual(abortedSignals[0].aborted, true);
+  if (hedgedRes.body.ok) {
+    assert.strictEqual(hedgedRes.body.model, BACKUP_MODEL);
+    assert.strictEqual(hedgedRes.body.fallbackUsed, true);
+    assert.strictEqual(hedgedRes.body.pendingCancelOrderId, 'ORD-103');
+  }
+});
+
+test('Discount policy safeguards prevent wrong OUT_OF_POLICY handoff and invented promos across Hinglish, Hindi, and English', async () => {
+  // 1. "डिस्काउंट कैसे मिलता है?" where Gemini wrongly attempts OUT_OF_POLICY handoff -> answered in Hindi with zero handoff
+  const hiWrongHandoff = await handleChatRequest({
+    rawBody: {
+      message: 'डिस्काउंट कैसे मिलता है?',
+      voiceSettings: { language: 'Auto-detect', customInstructions: '' },
+    },
+    apiKey: 'test-key',
+    fetchImpl: async () =>
+      Response.json({
+        candidates: [
+          {
+            content: {
+              role: 'model',
+              parts: [{ functionCall: { name: 'transfer_to_human', args: { reason_code: 'OUT_OF_POLICY' } } }],
+            },
+          },
+        ],
+      }),
+  });
+  assert.strictEqual(hiWrongHandoff.httpStatus, 200);
+  if (hiWrongHandoff.body.ok) {
+    assert.deepStrictEqual(hiWrongHandoff.body.toolsUsed, []);
+    assert.strictEqual(hiWrongHandoff.body.handoff, null);
+    assert.match(hiWrongHandoff.body.reply, /डिस्काउंट/);
+  }
+
+  // 2. "Discount kaise milega?" where Gemini hallucinates 20% discount when customInstructions is empty -> replaced safely in Hinglish
+  const hinglishInvented = await handleChatRequest({
+    rawBody: {
+      message: 'Discount kaise milega?',
+      voiceSettings: { language: 'Auto-detect', customInstructions: '' },
+    },
+    apiKey: 'test-key',
+    fetchImpl: async () =>
+      Response.json({
+        candidates: [
+          {
+            content: {
+              parts: [{ text: 'Abhi aapko 20% discount mil sakta hai code AURA20 se.' }],
+            },
+          },
+        ],
+      }),
+  });
+  assert.strictEqual(hinglishInvented.httpStatus, 200);
+  if (hinglishInvented.body.ok) {
+    assert.ok(!hinglishInvented.body.reply.includes('20%'));
+    assert.match(hinglishInvented.body.reply, /koi active discount ya offer nahi hai/i);
+  }
+
+  // 3. "Do you have any discounts?" with unnecessary text escalation -> answered cleanly in English
+  const enEscalation = await handleChatRequest({
+    rawBody: {
+      message: 'Do you have any discounts?',
+      voiceSettings: { language: 'English', customInstructions: '' },
+    },
+    apiKey: 'test-key',
+    fetchImpl: async () =>
+      Response.json({
+        candidates: [
+          {
+            content: {
+              parts: [{ text: 'I do not have that information, let me connect you to a human agent.' }],
+            },
+          },
+        ],
+      }),
+  });
+  assert.strictEqual(enEscalation.httpStatus, 200);
+  if (enEscalation.body.ok) {
+    assert.match(enEscalation.body.reply, /no active discount/i);
+  }
+
+  // 4. When customInstructions ARE set, system prompt drops the contradictory "NO active promotional offer" line
+  let promptWithOffer = '';
+  const withOffer = await handleChatRequest({
+    rawBody: {
+      message: 'डिस्काउंट कैसे मिलता है?',
+      voiceSettings: {
+        language: 'Auto-detect',
+        customInstructions: '10% off orders above ₹999',
+      },
+    },
+    apiKey: 'test-key',
+    fetchImpl: async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        systemInstruction?: { parts?: Array<{ text?: string }> };
+      };
+      promptWithOffer = body.systemInstruction?.parts?.[0]?.text ?? '';
+      return Response.json({
+        candidates: [{ content: { parts: [{ text: '₹999 से ऊपर 10% छूट है।' }] } }],
+      });
+    },
+  });
+  assert.strictEqual(withOffer.httpStatus, 200);
+  assert.ok(!promptWithOffer.includes('NO active promotional offer'));
+  assert.match(promptWithOffer, /10% off orders above ₹999/);
 });

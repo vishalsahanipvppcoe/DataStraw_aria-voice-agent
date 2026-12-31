@@ -2,6 +2,7 @@ import {
   buildCannotCancelReply,
   buildConfirmationQuestion,
   classifyConfirmationResponse,
+  containsInventedDiscountClaim,
   containsUnauthorizedCancelledClaim,
   containsUnauthorizedReturnClaim,
   evaluateDamageReportPolicy,
@@ -10,12 +11,14 @@ import {
   executeGetOrderDetails,
   executeTransferToHuman,
   getEffectiveServerOrder,
+  isDiscountPolicyQuestion,
   type HumanHandoffRecord,
 } from '../../shared/orderTools.ts';
 import { extractCustomerOrderIds } from '../../shared/spokenNumbers.ts';
 import {
   getCancelDeclinedText,
   getGuardFallbackText,
+  getNoActiveDiscountText,
   getServerChatErrorText,
   resolveReplyLanguage,
   type SupportedReplyLanguage,
@@ -35,6 +38,7 @@ export const MAX_MESSAGE_CHARS = 1000;
 export const MAX_REQUEST_BYTES = 24000;
 export const PRIMARY_TIMEOUT_MS = 3000;
 export const BACKUP_TIMEOUT_MS = 5000;
+export const BACKUP_HEDGE_DELAY_MS = 1200;
 export const SERVER_CHAT_BUDGET_MS = 8500;
 export const MAX_REQUESTS_PER_WINDOW = 12;
 export const RATE_LIMIT_WINDOW_MS = 60_000;
@@ -151,6 +155,7 @@ export interface HandleChatOptions {
   fetchImpl?: typeof fetch;
   primaryTimeoutMs?: number;
   backupTimeoutMs?: number;
+  backupHedgeDelayMs?: number;
   serverBudgetMs?: number;
   nowMs?: () => number;
   wallClockMs?: () => number;
@@ -292,6 +297,8 @@ function buildSystemPrompt(
         `- Do NOT ask for the order ID again; ask ONLY for the last 4 digits of the caller's phone number.\n`
       : '';
 
+  const hasConfiguredOffer = voiceSettings.customInstructions.trim().length > 0;
+
   return `You are Aria, a warm, clear, and brief customer support specialist for Aura Skincare.
 Keep replies natural for voice as plain conversational text without markdown, bullet points, or emojis.
 
@@ -305,7 +312,11 @@ AURA SKINCARE OFFICIAL POLICIES (Section 5 — FOLLOW STRICTLY):
 3. Damaged or defective items: Must be reported within 48 hours of delivery with photos for a replacement (offer/call transfer_to_human with DAMAGED_PRODUCT). Past 48 hours: state the 48-hour rule clearly, NEVER promise a replacement, and offer transfer_to_human.
 4. Cancellation: Allowed ONLY while Status is Processing (call cancel_order). Once Shipped or Out for Delivery, it cannot be cancelled, but the customer may refuse the package at the door.
 5. Cash on Delivery (COD): Available on orders up to ₹2,500 (cash or UPI at the door). Orders above ₹2,500 are not COD-eligible.
-6. Discounts: Mention a discount or offer ONLY when explicitly provided in manager Custom instructions. Right now there is NO active promotional offer.
+6. Discounts: ${
+    hasConfiguredOffer
+      ? 'Share ONLY the offer or discount explicitly written in Manager Custom instructions below; never invent extra discounts or coupon codes.'
+      : 'Discounts are covered by Section 5 policy — mention an offer ONLY when added in Manager Custom instructions. Right now there is NO active promotional offer; politely inform the customer directly without inventing discounts or transferring to a human.'
+  }
 7. Skin & health questions: Never give medical or dermatological advice. Politely advise speaking to a doctor or dermatologist.
 
 GUARDRAILS & TOOLS:
@@ -530,9 +541,14 @@ async function callGeminiOnce(params: {
   contents: GeminiContent[];
   maxOutputTokens?: number;
   timeoutMs: number;
+  abortSignal?: AbortSignal;
   fetchImpl: typeof fetch;
 }): Promise<SingleCallResult> {
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${params.model}:generateContent`;
+  const timeoutSignal = AbortSignal.timeout(params.timeoutMs);
+  const combinedSignal = params.abortSignal
+    ? AbortSignal.any([timeoutSignal, params.abortSignal])
+    : timeoutSignal;
 
   try {
     const response = await params.fetchImpl(endpoint, {
@@ -555,7 +571,7 @@ async function callGeminiOnce(params: {
           },
         },
       }),
-      signal: AbortSignal.timeout(params.timeoutMs),
+      signal: combinedSignal,
     });
 
     if (!response.ok) {
@@ -619,6 +635,7 @@ async function callWithFallback(params: {
   maxOutputTokens?: number;
   primaryTimeoutMs: number;
   backupTimeoutMs: number;
+  backupHedgeDelayMs: number;
   remainingBudgetMs: () => number;
   fetchImpl: typeof fetch;
   nowMs: () => number;
@@ -627,23 +644,27 @@ async function callWithFallback(params: {
   | { ok: false; status: number }
 > {
   const firstBudget = Math.min(params.primaryTimeoutMs, Math.max(200, params.remainingBudgetMs()));
+  const primaryAbort = new AbortController();
   const pStart = params.nowMs();
-  const primaryRes = await callGeminiOnce({
+  const primaryPromise = callGeminiOnce({
     model: params.primaryModel,
     apiKey: params.apiKey,
     systemPrompt: params.systemPrompt,
     contents: params.contents,
     maxOutputTokens: params.maxOutputTokens,
     timeoutMs: firstBudget,
+    abortSignal: primaryAbort.signal,
     fetchImpl: params.fetchImpl,
-  });
-  const primaryMs = Math.max(0, Math.round(params.nowMs() - pStart));
+  }).then((res) => ({
+    res,
+    elapsedMs: Math.max(0, Math.round(params.nowMs() - pStart)),
+  }));
 
-  if (primaryRes.ok) {
-    return { ok: true, result: primaryRes, model: params.primaryModel, fallbackUsed: false };
-  }
-
-  if (primaryRes.status === 401 || primaryRes.status === 403 || params.disableFallback) {
+  if (params.disableFallback) {
+    const { res: primaryRes, elapsedMs: primaryMs } = await primaryPromise;
+    if (primaryRes.ok) {
+      return { ok: true, result: primaryRes, model: params.primaryModel, fallbackUsed: false };
+    }
     console.warn('[api/chat] model failure', {
       primaryModel: params.primaryModel,
       primaryStatus: primaryRes.status,
@@ -652,50 +673,184 @@ async function callWithFallback(params: {
     return { ok: false, status: primaryRes.status };
   }
 
+  // Delayed parallel hedge: if primary answers before hedgeDelayMs, never launch backup.
+  let hedgeTimer: ReturnType<typeof globalThis.setTimeout> | undefined;
+  const earlyPrimary = await Promise.race([
+    primaryPromise.then((outcome) => ({ kind: 'settled' as const, outcome })),
+    new Promise<{ kind: 'hedge' }>((resolve) => {
+      hedgeTimer = globalThis.setTimeout(() => resolve({ kind: 'hedge' }), params.backupHedgeDelayMs);
+    }),
+  ]);
+  if (hedgeTimer !== undefined) {
+    globalThis.clearTimeout(hedgeTimer);
+  }
+
+  if (earlyPrimary.kind === 'settled') {
+    const { res: primaryRes, elapsedMs: primaryMs } = earlyPrimary.outcome;
+    if (primaryRes.ok) {
+      return { ok: true, result: primaryRes, model: params.primaryModel, fallbackUsed: false };
+    }
+    if (primaryRes.status === 401 || primaryRes.status === 403) {
+      console.warn('[api/chat] model failure', {
+        primaryModel: params.primaryModel,
+        primaryStatus: primaryRes.status,
+        primaryMs,
+      });
+      return { ok: false, status: primaryRes.status };
+    }
+
+    const remainingForBackup = params.remainingBudgetMs();
+    if (remainingForBackup < 400) {
+      console.warn('[api/chat] server budget exhausted before backup', {
+        primaryModel: params.primaryModel,
+        primaryStatus: primaryRes.status,
+        primaryMs,
+      });
+      return { ok: false, status: 504 };
+    }
+
+    const secondBudget = Math.min(params.backupTimeoutMs, remainingForBackup);
+    const bStart = params.nowMs();
+    const backupRes = await callGeminiOnce({
+      model: params.backupModel,
+      apiKey: params.apiKey,
+      systemPrompt: params.systemPrompt,
+      contents: params.contents,
+      maxOutputTokens: params.maxOutputTokens,
+      timeoutMs: secondBudget,
+      fetchImpl: params.fetchImpl,
+    });
+    const backupMs = Math.max(0, Math.round(params.nowMs() - bStart));
+
+    if (backupRes.ok) {
+      console.warn('[api/chat] primary failed; backup succeeded', {
+        primaryModel: params.primaryModel,
+        primaryStatus: primaryRes.status,
+        primaryMs,
+        backupModel: params.backupModel,
+        backupMs,
+      });
+      return { ok: true, result: backupRes, model: params.backupModel, fallbackUsed: true };
+    }
+
+    console.warn('[api/chat] primary and backup failed', {
+      primaryModel: params.primaryModel,
+      primaryStatus: primaryRes.status,
+      primaryMs,
+      backupModel: params.backupModel,
+      backupStatus: backupRes.status,
+      backupMs,
+    });
+    const rateLimited = primaryRes.status === 429 || backupRes.status === 429;
+    return { ok: false, status: rateLimited ? 429 : 503 };
+  }
+
+  // Primary did not resolve within hedgeDelayMs: run backup in parallel and take first ok:true winner.
   const remainingForBackup = params.remainingBudgetMs();
   if (remainingForBackup < 400) {
+    const { res: primaryRes, elapsedMs: primaryMs } = await primaryPromise;
+    if (primaryRes.ok) {
+      return { ok: true, result: primaryRes, model: params.primaryModel, fallbackUsed: false };
+    }
     console.warn('[api/chat] server budget exhausted before backup', {
       primaryModel: params.primaryModel,
       primaryStatus: primaryRes.status,
       primaryMs,
     });
-    return { ok: false, status: 504 };
+    return { ok: false, status: primaryRes.status === 429 ? 429 : 504 };
   }
 
+  const backupAbort = new AbortController();
   const secondBudget = Math.min(params.backupTimeoutMs, remainingForBackup);
   const bStart = params.nowMs();
-  const backupRes = await callGeminiOnce({
+  const backupPromise = callGeminiOnce({
     model: params.backupModel,
     apiKey: params.apiKey,
     systemPrompt: params.systemPrompt,
     contents: params.contents,
     maxOutputTokens: params.maxOutputTokens,
     timeoutMs: secondBudget,
+    abortSignal: backupAbort.signal,
     fetchImpl: params.fetchImpl,
-  });
-  const backupMs = Math.max(0, Math.round(params.nowMs() - bStart));
+  }).then((res) => ({
+    res,
+    elapsedMs: Math.max(0, Math.round(params.nowMs() - bStart)),
+  }));
 
-  if (backupRes.ok) {
-    console.warn('[api/chat] primary failed; backup succeeded', {
-      primaryModel: params.primaryModel,
-      primaryStatus: primaryRes.status,
-      primaryMs,
-      backupModel: params.backupModel,
-      backupMs,
-    });
-    return { ok: true, result: backupRes, model: params.backupModel, fallbackUsed: true };
+  const winner = await Promise.any([
+    primaryPromise.then((outcome) => {
+      if (!outcome.res.ok) {
+        throw new Error('primary_failed');
+      }
+      return { model: params.primaryModel, fallbackUsed: false, outcome };
+    }),
+    backupPromise.then((outcome) => {
+      if (!outcome.res.ok) {
+        throw new Error('backup_failed');
+      }
+      return { model: params.backupModel, fallbackUsed: true, outcome };
+    }),
+  ]).catch(() => null);
+
+  if (winner) {
+    if (winner.fallbackUsed) {
+      primaryAbort.abort('hedged_backup_won');
+      console.warn('[api/chat] hedged backup won race', {
+        primaryModel: params.primaryModel,
+        backupModel: params.backupModel,
+        backupMs: winner.outcome.elapsedMs,
+      });
+    } else {
+      backupAbort.abort('hedged_primary_won');
+    }
+    return {
+      ok: true,
+      result: winner.outcome.res as Extract<SingleCallResult, { ok: true }>,
+      model: winner.model,
+      fallbackUsed: winner.fallbackUsed,
+    };
+  }
+
+  const [primaryOutcome, backupOutcome] = await Promise.all([primaryPromise, backupPromise]);
+  if (primaryOutcome.res.ok) {
+    return {
+      ok: true,
+      result: primaryOutcome.res,
+      model: params.primaryModel,
+      fallbackUsed: false,
+    };
+  }
+  if (backupOutcome.res.ok) {
+    return {
+      ok: true,
+      result: backupOutcome.res,
+      model: params.backupModel,
+      fallbackUsed: true,
+    };
   }
 
   console.warn('[api/chat] primary and backup failed', {
     primaryModel: params.primaryModel,
-    primaryStatus: primaryRes.status,
-    primaryMs,
+    primaryStatus: primaryOutcome.res.status,
+    primaryMs: primaryOutcome.elapsedMs,
     backupModel: params.backupModel,
-    backupStatus: backupRes.status,
-    backupMs,
+    backupStatus: backupOutcome.res.status,
+    backupMs: backupOutcome.elapsedMs,
   });
 
-  const rateLimited = primaryRes.status === 429 || backupRes.status === 429;
+  if (
+    primaryOutcome.res.status === 401 ||
+    primaryOutcome.res.status === 403 ||
+    backupOutcome.res.status === 401 ||
+    backupOutcome.res.status === 403
+  ) {
+    const authStatus =
+      primaryOutcome.res.status === 401 || primaryOutcome.res.status === 403
+        ? primaryOutcome.res.status
+        : backupOutcome.res.status;
+    return { ok: false, status: authStatus };
+  }
+  const rateLimited = primaryOutcome.res.status === 429 || backupOutcome.res.status === 429;
   return { ok: false, status: rateLimited ? 429 : 503 };
 }
 
@@ -735,6 +890,7 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
   const serverBudgetMs = options.serverBudgetMs ?? SERVER_CHAT_BUDGET_MS;
   const primaryTimeoutMs = options.primaryTimeoutMs ?? PRIMARY_TIMEOUT_MS;
   const backupTimeoutMs = options.backupTimeoutMs ?? BACKUP_TIMEOUT_MS;
+  const backupHedgeDelayMs = options.backupHedgeDelayMs ?? BACKUP_HEDGE_DELAY_MS;
   const remainingBudgetMs = () => Math.max(0, serverBudgetMs - (nowFn() - startPerfMs));
 
   const verifiedToken = verifySessionToken(
@@ -918,6 +1074,9 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
     });
   };
 
+  const hasConfiguredCustomInstructions = validation.value.voiceSettings.customInstructions.length > 0;
+  const isDiscountQuery = isDiscountPolicyQuestion(validation.value.message);
+
   const sanitizeModelTextReply = (rawReply: string): string => {
     const verifiedOrder = sessionState.verifiedOrderId
       ? getEffectiveServerOrder(sessionState.verifiedOrderId, mergedCancelledIds(), wallNowMs)
@@ -929,6 +1088,18 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
         sanitized = getGuardFallbackText('RETURN_ELIGIBLE', targetLanguage);
       } else {
         sanitized = getGuardFallbackText('RETURN_GENERAL', targetLanguage);
+      }
+    }
+
+    if (!hasConfiguredCustomInstructions) {
+      const claimsInventedOffer = containsInventedDiscountClaim(sanitized, false);
+      const unnecessaryDiscountEscalation =
+        isDiscountQuery &&
+        /\b(?:transfer|connect|human|agent|don't have that information|do not have that information)\b|ह्यूमन|एजेंट|जानकारी नहीं/iu.test(
+          sanitized,
+        );
+      if (claimsInventedOffer || unnecessaryDiscountEscalation) {
+        return getNoActiveDiscountText(targetLanguage);
       }
     }
 
@@ -1020,6 +1191,7 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
     maxOutputTokens,
     primaryTimeoutMs,
     backupTimeoutMs,
+    backupHedgeDelayMs,
     remainingBudgetMs,
     fetchImpl,
     nowMs: nowFn,
@@ -1070,6 +1242,22 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
       typeof firstTurn.result.callArgs.reason_code === 'string'
         ? firstTurn.result.callArgs.reason_code
         : '';
+    const normalizedReason = rawReasonCode.trim().toUpperCase();
+    // Discount questions with no configured offer are covered by Section 5; never hand off as OUT_OF_POLICY.
+    if (
+      !hasConfiguredCustomInstructions &&
+      isDiscountQuery &&
+      (normalizedReason === '' || normalizedReason === 'OUT_OF_POLICY')
+    ) {
+      return buildSuccessResult({
+        reply: getNoActiveDiscountText(targetLanguage),
+        model: firstTurn.model,
+        fallbackUsed: firstTurn.fallbackUsed,
+        modelCalls: 1,
+        toolLatencyMs: 0,
+        toolsUsed: [],
+      });
+    }
     return handleTransferToHumanStep({
       rawReasonCode,
       priorTools: [],
@@ -1191,6 +1379,7 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
     maxOutputTokens,
     primaryTimeoutMs,
     backupTimeoutMs,
+    backupHedgeDelayMs,
     remainingBudgetMs,
     fetchImpl,
     nowMs: nowFn,

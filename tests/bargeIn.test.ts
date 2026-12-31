@@ -542,3 +542,18 @@ test('CALL-0004 regression: Aria echo phrases blocked during & post TTS while ge
     'please check my order now',
   );
 });
+
+test('Cross-script phonetic echo guard drops Devanagari echo of Roman Hinglish TTS while preserving real Hindi speech', () => {
+  const hinglishAria = 'Maine aapka order check kar liya hai. Delivery teen din mein hogi.';
+
+  // Chrome hi-IN STT hearing Aria's Roman Hinglish back as Devanagari echo is blocked
+  assert.strictEqual(interruption('मैंने आपका ऑर्डर चेक कर लिया', hinglishAria), null);
+  assert.strictEqual(isPostTtsTailEcho('मैंने आपका ऑर्डर चेक कर लिया', hinglishAria), true);
+
+  // Genuine Hindi customer interruption (stop cue or fresh question) MUST still pass cleanly
+  const interrupt = interruption('रुको मेरा ऑर्डर चेक करो', hinglishAria);
+  assert.ok(interrupt !== null && interrupt.includes('रुको'));
+  assert.strictEqual(isPostTtsTailEcho('मेरा ऑर्डर कहाँ है', hinglishAria), false);
+  assert.strictEqual(isPostTtsTailEcho('हाँ कर दो', hinglishAria), false);
+  assert.strictEqual(isPostTtsTailEcho('नहीं', hinglishAria), false);
+});

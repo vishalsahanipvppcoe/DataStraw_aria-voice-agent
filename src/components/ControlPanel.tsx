@@ -168,10 +168,9 @@ export function ControlPanel({
               ))}
             </div>
             <p className="muted small">
-              Mic starts in <code>hi-IN</code> for Hindi, or <code>en-IN</code> for English/Hinglish.{' '}
-              <strong>Auto-detect does not reliably recognize spoken Hindi on en-IN</strong> — use
-              the mid-call <strong>Mic</strong> toggle or select Hindi mode when speaking Devanagari
-              Hindi.
+              Mic starts in <code>hi-IN</code> for Hindi and Hinglish, or <code>en-IN</code> for
+              English and Auto-detect. <strong>Auto-detect</strong> switches mic language when Hindi
+              or Hinglish is detected; use the mid-call <strong>Mic</strong> toggle anytime.
             </p>
           </div>
         </div>

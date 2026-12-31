@@ -143,3 +143,32 @@ test('Unauthorized cancelled and return-created guards catch English, Hindi, and
     false,
   );
 });
+
+test('Auto-detect conservatively distinguishes Devanagari Hinglish from pure Hindi while explicit Hinglish always stays Hinglish', () => {
+  // Pure Hindi sentences (including common domain word "ऑर्डर" / "डिलीवरी") stay Hindi
+  assert.strictEqual(detectLanguageFromUtterance('मेरा ऑर्डर कहाँ है?'), 'Hindi');
+  assert.strictEqual(detectLanguageFromUtterance('मेरे ऑर्डर की डिलीवरी कब होगी?'), 'Hindi');
+  assert.strictEqual(detectLanguageFromUtterance('कृपया मेरा ऑर्डर रद्द कर दीजिए।'), 'Hindi');
+  assert.strictEqual(detectLanguageFromUtterance('मेरा सामान टूटा हुआ आया है, सहायता करें।'), 'Hindi');
+  assert.strictEqual(detectLanguageFromUtterance('ORD-103 कहाँ है?'), 'Hindi');
+
+  // Conservative Devanagari-English lexical cues and mixed script detect Hinglish
+  assert.strictEqual(detectLanguageFromUtterance('मेरा ऑर्डर चेक करो'), 'Hinglish');
+  assert.strictEqual(detectLanguageFromUtterance('मेरा ऑर्डर कैंसिल करना है'), 'Hinglish');
+  assert.strictEqual(detectLanguageFromUtterance('प्लीज रिटर्न पॉलिसी बताइए'), 'Hinglish');
+  assert.strictEqual(detectLanguageFromUtterance('शिपिंग चार्ज कितना है?'), 'Hinglish');
+  assert.strictEqual(detectLanguageFromUtterance('मेरा ORD-103 cancel कर दो'), 'Hinglish');
+
+  // Single repeated secondary word shouldn't be misread as 2 distinct Hinglish cues
+  assert.strictEqual(detectLanguageFromUtterance('ऑफर के बारे में बताएं, कोई ऑफर है?'), 'Hindi');
+
+  // Explicitly selected Hinglish preserves Hinglish replies regardless of Devanagari script
+  assert.strictEqual(
+    resolveReplyLanguage({
+      setting: 'Hinglish',
+      utterance: 'मेरा ऑर्डर कहाँ है?',
+      lastDetectedLanguage: 'Hindi',
+    }),
+    'Hinglish',
+  );
+});

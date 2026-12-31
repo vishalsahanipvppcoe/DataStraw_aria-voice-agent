@@ -6,6 +6,7 @@ import {
   UNIFORM_VERIFICATION_ERROR,
   VERIFICATION_LOCKED_ERROR,
   classifyConfirmationResponse,
+  containsInventedDiscountClaim,
   containsUnauthorizedCancelledClaim,
   containsUnauthorizedReturnClaim,
   evaluateDamageReportPolicy,
@@ -16,6 +17,7 @@ import {
   executeTransferToHuman,
   getEffectiveServerOrder,
   isCodEligible,
+  isDiscountPolicyQuestion,
 } from '../shared/orderTools.ts';
 
 const FIXED_NOW = Date.UTC(2026, 11, 30, 8, 0, 0);
@@ -302,4 +304,13 @@ test('Shipping ₹499 threshold, COD ₹2,500 limit, return/damage rules, and MI
 
   assert.strictEqual(containsUnauthorizedReturnClaim('I have created your return for ORD-104.'), true);
   assert.strictEqual(containsUnauthorizedReturnClaim('Is the item unopened and unused?'), false);
+
+  assert.strictEqual(isDiscountPolicyQuestion('Discount kaise milega?'), true);
+  assert.strictEqual(isDiscountPolicyQuestion('डिस्काउंट कैसे मिलता है?'), true);
+  assert.strictEqual(isDiscountPolicyQuestion('Do you have any discounts?'), true);
+  assert.strictEqual(isDiscountPolicyQuestion('Connect me to a human about discounts'), false);
+
+  assert.strictEqual(containsInventedDiscountClaim('Use promo code AURA10 for 10% off!', false), true);
+  assert.strictEqual(containsInventedDiscountClaim('Use promo code AURA10 for 10% off!', true), false);
+  assert.strictEqual(containsInventedDiscountClaim('There is no active discount right now.', false), false);
 });
