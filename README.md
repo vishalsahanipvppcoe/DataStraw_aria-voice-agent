@@ -1,7 +1,6 @@
 # Aria — Aura Skincare AI Voice Agent
 
-**Live App:** [https://data-straw-aria-voice-agent.vercel.app/](https://data-straw-aria-voice-agent.vercel.app/)  
-**Repository:** [https://github.com/vishalsahanipvppcoe/DataStraw_aria-voice-agent](https://github.com/vishalsahanipvppcoe/DataStraw_aria-voice-agent)
+**Live App:** [https://data-straw-aria-voice-agent.vercel.app/](https://data-straw-aria-voice-agent.vercel.app/)
 
 Aria is a browser voice support agent for **Aura Skincare**. One shared agent handles callers without login in English, Hindi, or Hinglish, while a support manager controls voice speed, tone, reply length, voice, language, and custom instructions live and reviews saved calls.
 
