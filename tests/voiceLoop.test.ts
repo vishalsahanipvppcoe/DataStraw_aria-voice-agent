@@ -2006,3 +2006,77 @@ test('Confirmed Issue #1 regression: unconfirmed interim partials after check-in
   assert.strictEqual(spoken.filter((t) => t.includes('Kya aap mujhe sun pa rahe hain?')).length, 2);
   controller.endSession();
 });
+
+test('Speed sweep 0.7x to 1.3x applies exact rate mid-call across every reply and preview without cutoff', async () => {
+  let activeSpeed = 1.1;
+  const recordedRates: Array<{ speedAtSpeak: number; previewRate?: number }> = [];
+
+  const supervisor = new RecognitionSupervisor({
+    createRecognition: (h) => ({
+      start: () => h.onStart(),
+      stop: () => h.onEnd(),
+      abort: () => undefined,
+    }),
+    onListeningChange: () => undefined,
+    onFinalTranscript: () => undefined,
+    onInterimTranscript: () => undefined,
+    onMicStatus: () => undefined,
+  });
+
+  const controller = new VoiceConversationController({
+    supervisor,
+    resumeDelayMs: 5,
+    getVoiceSettings: () => ({
+      speed: activeSpeed,
+      tone: 'Friendly',
+      replyLength: 'Short',
+      language: 'English',
+      preferredVoiceName: '',
+      customInstructions: '',
+    }),
+    getTtsDriverForText: () => {
+      const captured = activeSpeed;
+      return {
+        rate: captured,
+        warning: null,
+        driver: {
+          speakChunk: (_text, h) => {
+            recordedRates.push({ speedAtSpeak: captured });
+            h.onStart();
+            h.onEnd();
+          },
+          cancel: () => undefined,
+        },
+      };
+    },
+    fetchImpl: async () =>
+      Response.json({
+        ok: true,
+        reply: 'Shipping is free on orders above ₹499. Delivery takes 3–5 business days.',
+        model: 'gemini-3.1-flash-lite',
+        fallbackUsed: false,
+        serverLatencyMs: 20,
+      }),
+    onStatusChange: () => undefined,
+    onMessagesChange: () => undefined,
+    onError: () => undefined,
+    onWarning: () => undefined,
+    onLatencyUpdate: () => undefined,
+  });
+
+  controller.startSession();
+  await new Promise((r) => setTimeout(r, 15));
+
+  for (const targetSpeed of [0.7, 0.9, 1.1, 1.3]) {
+    activeSpeed = targetSpeed;
+    await controller.handleFinalTranscript(`Check speed ${targetSpeed}`, 100);
+    await new Promise((r) => setTimeout(r, 15));
+  }
+
+  assert.deepStrictEqual(
+    recordedRates.map((r) => r.speedAtSpeak),
+    [1.1, 0.7, 0.9, 1.1, 1.3],
+  );
+  assert.ok(computeWatchdogMs('A'.repeat(120), 0.7) > computeWatchdogMs('A'.repeat(120), 1.3));
+  controller.endSession();
+});

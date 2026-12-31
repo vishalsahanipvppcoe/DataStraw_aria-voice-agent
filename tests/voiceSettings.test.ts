@@ -32,6 +32,10 @@ test('VoiceSettings defaults to 1.1x speed, Friendly tone, Auto-detect, Short', 
   assert.strictEqual(clampSpeechSpeed(0.4), 0.7);
   assert.strictEqual(clampSpeechSpeed(1.8), 1.3);
   assert.strictEqual(clampSpeechSpeed(1.14), 1.1);
+
+  for (const step of [0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3]) {
+    assert.strictEqual(clampSpeechSpeed(step + 0.000000001), step);
+  }
 });
 
 test('VoiceSettings persists in storage, handles corrupt JSON and QuotaExceededError, and resets cleanly', () => {

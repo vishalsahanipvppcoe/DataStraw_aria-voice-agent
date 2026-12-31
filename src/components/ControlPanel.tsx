@@ -79,10 +79,21 @@ export function ControlPanel({
               onChange({ ...settings, speed: Number(ev.target.value) });
             }}
           />
-          <div className="slider-scale muted small">
-            <span>0.7x (Slow)</span>
-            <span>1.1x (Default)</span>
-            <span>1.3x (Fast)</span>
+          <div className="slider-scale muted small" role="group" aria-label="Speed presets">
+            {[
+              { value: 0.7, label: '0.7x (Slow)' },
+              { value: 1.1, label: '1.1x (Default)' },
+              { value: 1.3, label: '1.3x (Fast)' },
+            ].map((preset) => (
+              <button
+                key={preset.value}
+                type="button"
+                className={settings.speed === preset.value ? 'btn btn-sm active' : 'btn btn-sm'}
+                onClick={() => onChange({ ...settings, speed: preset.value })}
+              >
+                {preset.label}
+              </button>
+            ))}
           </div>
         </div>
 

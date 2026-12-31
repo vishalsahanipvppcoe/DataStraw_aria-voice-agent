@@ -596,8 +596,10 @@ select {
 
 .slider-scale {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
-  margin-top: 0.25rem;
+  gap: 0.35rem;
+  margin-top: 0.35rem;
   font-size: 0.74rem;
 }
 

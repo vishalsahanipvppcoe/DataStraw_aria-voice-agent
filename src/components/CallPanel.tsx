@@ -27,7 +27,7 @@ import {
 } from '../orders/orderStore.ts';
 import type { AuraOrder } from '../../shared/orders.ts';
 import type { HumanHandoffRecord } from '../../shared/orderTools.ts';
-import type { VoiceSettings } from '../settings/voiceSettings.ts';
+import { clampSpeechSpeed, type VoiceSettings } from '../settings/voiceSettings.ts';
 import {
   loadCallRecords,
   saveCallRecord,
@@ -78,6 +78,40 @@ export function CallPanel({
   useEffect(() => {
     voiceSettingsRef.current = voiceSettings;
   }, [voiceSettings]);
+
+  const activeUtterancesRef = useRef<Set<SpeechSynthesisUtterance>>(new Set());
+
+  const speakUtteranceSafely = useCallback(
+    (
+      chunkText: string,
+      voice: SpeechSynthesisVoice,
+      handlers: {
+        onStart: () => void;
+        onEnd: () => void;
+        onError: (code: string) => void;
+      },
+    ) => {
+      const utterance = new SpeechSynthesisUtterance(chunkText);
+      utterance.voice = voice;
+      utterance.lang = voice.lang;
+      utterance.rate = clampSpeechSpeed(voiceSettingsRef.current.speed);
+      activeUtterancesRef.current.add(utterance);
+      const release = () => {
+        activeUtterancesRef.current.delete(utterance);
+      };
+      utterance.onstart = () => handlers.onStart();
+      utterance.onend = () => {
+        release();
+        handlers.onEnd();
+      };
+      utterance.onerror = (ev) => {
+        release();
+        handlers.onError(ev.error);
+      };
+      window.speechSynthesis.speak(utterance);
+    },
+    [],
+  );
 
   const voicesRef = useRef<readonly SpeechSynthesisVoice[]>(voices);
   useEffect(() => {
@@ -274,24 +308,19 @@ export function CallPanel({
         }
 
         const chosenVoice = selection.voice;
-        const activeRate = voiceSettingsRef.current.speed;
+        const activeRate = clampSpeechSpeed(voiceSettingsRef.current.speed);
         let cancelledPriorQueue = false;
         const driver: TtsDriver = {
           speakChunk: (chunkText, handlers) => {
             if (!cancelledPriorQueue) {
+              activeUtterancesRef.current.clear();
               window.speechSynthesis.cancel();
               cancelledPriorQueue = true;
             }
-            const utterance = new SpeechSynthesisUtterance(chunkText);
-            utterance.voice = chosenVoice;
-            utterance.lang = chosenVoice.lang;
-            utterance.rate = voiceSettingsRef.current.speed;
-            utterance.onstart = () => handlers.onStart();
-            utterance.onend = () => handlers.onEnd();
-            utterance.onerror = (ev) => handlers.onError(ev.error);
-            window.speechSynthesis.speak(utterance);
+            speakUtteranceSafely(chunkText, chosenVoice, handlers);
           },
           cancel: () => {
+            activeUtterancesRef.current.clear();
             window.speechSynthesis.cancel();
           },
         };
@@ -344,7 +373,7 @@ export function CallPanel({
       controllerRef.current = null;
       supervisorRef.current = null;
     };
-  }, [capabilities.hasSynthesis, persistActiveCallOnce]);
+  }, [capabilities.hasSynthesis, persistActiveCallOnce, speakUtteranceSafely]);
 
   useEffect(() => {
     const handlePageHide = () => {
@@ -506,20 +535,15 @@ export function CallPanel({
         return;
       }
       const previewText = buildVoicePreviewText(matched);
-      const previewRate = voiceSettingsRef.current.speed;
+      const previewRate = clampSpeechSpeed(voiceSettingsRef.current.speed);
       const driver: TtsDriver = {
         speakChunk: (chunkText, handlers) => {
+          activeUtterancesRef.current.clear();
           window.speechSynthesis.cancel();
-          const utterance = new SpeechSynthesisUtterance(chunkText);
-          utterance.voice = matched;
-          utterance.lang = matched.lang;
-          utterance.rate = voiceSettingsRef.current.speed;
-          utterance.onstart = () => handlers.onStart();
-          utterance.onend = () => handlers.onEnd();
-          utterance.onerror = (ev) => handlers.onError(ev.error);
-          window.speechSynthesis.speak(utterance);
+          speakUtteranceSafely(chunkText, matched, handlers);
         },
         cancel: () => {
+          activeUtterancesRef.current.clear();
           window.speechSynthesis.cancel();
         },
       };
@@ -528,7 +552,7 @@ export function CallPanel({
     return () => {
       registerPreviewRunner(null);
     };
-  }, [capabilities.hasSynthesis, registerPreviewRunner]);
+  }, [capabilities.hasSynthesis, registerPreviewRunner, speakUtteranceSafely]);
 
   const isChecking = snapshot.phase === 'checking';
   const isActive = snapshot.phase === 'active';
