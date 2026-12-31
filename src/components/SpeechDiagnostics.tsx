@@ -549,7 +549,7 @@ export function SpeechDiagnostics() {
   return (
     <div className="diag-page">
       <header className="diag-header">
-        <h1>Aria — Browser Speech Diagnostics (Task 1.5)</h1>
+        <h1>Aria — Browser Speech Diagnostics</h1>
         <p className="muted">
           Simple Chrome STT, TTS, voice, speed, long-reply, and echo/barge-in check.
         </p>

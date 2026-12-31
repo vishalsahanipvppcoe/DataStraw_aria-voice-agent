@@ -1394,7 +1394,7 @@ test('VoiceConversationController.sendTypedMessage works before Start Call (text
   controller.endSession();
 });
 
-test('Task 2.6 silence timer runs only while Listening, ignores no-speech mic restarts, speaks one check-in then ends politely saving once', async () => {
+test('Silence timer runs only while Listening, ignores no-speech mic restarts, speaks one check-in then ends politely saving once', async () => {
   let latestHandlers: {
     onStart: () => void;
     onError: (code: string) => void;
@@ -1527,7 +1527,7 @@ test('Task 2.6 silence timer runs only while Listening, ignores no-speech mic re
   assert.strictEqual(controller.exportCallSnapshot().endedBySilence, true);
 });
 
-test('Task 7.2 call turn and duration caps wrap up politely without calling Gemini beyond limit', async () => {
+test('Call turn and duration caps wrap up politely without calling Gemini beyond limit', async () => {
   let apiCalls = 0;
   let autoEndCount = 0;
   const spoken: string[] = [];

@@ -7,7 +7,7 @@ import {
   parsePhoneLast4,
 } from '../shared/spokenNumbers.ts';
 
-test('parseOrderId handles exact, spoken English, Hindi, Devanagari, and Task 1.5 STT variants', () => {
+test('parseOrderId handles exact, spoken English, Hindi, Devanagari, and Chrome STT variants', () => {
   assert.deepStrictEqual(parseOrderId('ORD-103'), {
     orderId: 'ORD-103',
     needsReadBack: false,
@@ -60,14 +60,14 @@ test('parsePhoneLast4 handles English words, double digits, Hindi words, and स
     usedHomophoneCorrection: false,
   });
 
-  // Task 1.5 real Chrome output: "double one seven seven" collapsed to "double 177"
+  // Chrome output: "double one seven seven" collapsed to "double 177"
   assert.deepStrictEqual(parsePhoneLast4('digits double 177'), {
     digits: '1177',
     needsReadBack: true,
     usedHomophoneCorrection: false,
   });
 
-  // Task 1.5 real Hindi Chrome output: "सात सात" transcribed as "साथ साथ"
+  // Hindi Chrome output: "सात सात" transcribed as "साथ साथ"
   assert.deepStrictEqual(parsePhoneLast4('फोन एक एक साथ साथ'), {
     digits: '1177',
     needsReadBack: true,

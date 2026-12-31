@@ -64,7 +64,8 @@ export function ManagerDashboard({
           <div className="kpi-label">Share Resolved</div>
           <div className="kpi-value">{metrics.resolved.pct}%</div>
           <div className="kpi-sub">
-            {metrics.resolved.fractionLabel} voice calls resolved (excludes silence-only calls)
+            {metrics.resolved.fractionLabel} voice calls resolved (silence-only calls stay
+            unresolved)
           </div>
         </div>
 

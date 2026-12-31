@@ -1775,7 +1775,7 @@ export class VoiceConversationController {
   }
 
   /**
-   * Exports server-derived facts, transcript, and language/settings snapshot for Task 5 call records.
+   * Exports server-derived facts, transcript, and language/settings snapshot for structured call records.
    */
   exportCallSnapshot(): CallRecordSnapshotSource {
     const liveSettings = this.cb.getVoiceSettings?.() ?? DEFAULT_VOICE_SETTINGS;

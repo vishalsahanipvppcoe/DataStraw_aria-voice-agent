@@ -112,7 +112,7 @@ function tokenizeSpokenDigits(rawText: string): {
 
     if (/^\d+$/.test(token)) {
       if (repeatCount > 1) {
-        // Handles Task 1.5 Chrome STT output like "double 177" -> "1177"
+        // Handles Chrome STT output like "double 177" -> "1177"
         const firstDigit = token[0];
         digitStream += firstDigit.repeat(repeatCount) + token.slice(1);
         repeatCount = 1;

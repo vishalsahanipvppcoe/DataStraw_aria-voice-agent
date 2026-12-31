@@ -957,7 +957,7 @@ test('customInstructions validates length, carries promotional offers when set, 
   }
 });
 
-test('Task 7.2 session rate limiter returns 429 cleanly after cap and resets after window expires', async () => {
+test('Session rate limiter returns 429 cleanly after cap and resets after window expires', async () => {
   resetRateLimitBuckets();
   let wallMs = 5_000_000;
   let fetchCalls = 0;
