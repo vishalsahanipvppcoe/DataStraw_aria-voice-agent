@@ -3,123 +3,52 @@
 **Live App:** [https://data-straw-aria-voice-agent.vercel.app/](https://data-straw-aria-voice-agent.vercel.app/)  
 **Repository:** [https://github.com/vishalsahanipvppcoe/DataStraw_aria-voice-agent](https://github.com/vishalsahanipvppcoe/DataStraw_aria-voice-agent)
 
-Aria is a browser-based customer support voice agent for **Aura Skincare**. One shared Aria agent handles any caller without a login screen, answers questions in English, Hindi, or Hinglish, verifies order details before sharing data or cancelling orders, escalates damaged-item cases, and gives Aura's support manager live voice controls, call history, and a manager dashboard.
+Aria is a browser voice support agent for **Aura Skincare**. One shared agent handles callers without login in English, Hindi, or Hinglish, while a support manager controls voice speed, tone, reply length, voice, language, and custom instructions live and reviews saved calls.
 
----
+## Setup
 
-## Implemented Features
+Requires **Node.js `>= 22.18.0`**, **Google Chrome**, and a **Gemini API key** (`GEMINI_API_KEY`).
 
-- **Hands-free voice calls (`Aria Call`):** Continuous Chrome `SpeechRecognition` and `SpeechSynthesis` loop with clear `Listening`, `Thinking`, `Speaking`, and `Resuming mic` states, a `500 ms` settle buffer with overlap-aware trailing-interim merging, `10 s` silence check-in followed by `10 s` polite hangup, response latency readout, barge-in handling, and a **Voice + Text** message box sharing the same conversation.
-- **Voice Control Panel (Manager Controls):**
-  - **Speed** (`0.7x`–`1.3x` in `0.1x` steps, default `1.1x`), **Tone** (`Friendly`, `Formal`, `Empathetic`), and **Reply length** (`Short`, `Detailed`) update live from Aria's next reply.
-  - **Approved female voices** with mic-safe **Preview** buttons (`Google हिन्दी` for Hindi/Hinglish; `Microsoft Heera` or an approved English female voice for English).
-  - **Language** (`Auto-detect`, `English`, `Hindi`, `Hinglish` — `Applies from next call` for initial mic locale) plus a mid-call **Mic (`EN / Hinglish (en-IN)` ↔ `Hindi (hi-IN)`)** toggle.
-  - **Custom instructions** (up to 300 characters; always lower priority than Aura Skincare policies).
-  - Persists automatically in `localStorage` with **Reset to defaults**.
-- **Brand Rules & Tool Calling (`get_order_details`, `cancel_order`, `transfer_to_human`):** Enforces shipping, COD, return, damage (asking once for verification before damaged-item escalation), cancellation, discount, medical, and off-topic rules in shared TypeScript, with English and Hindi spoken-number parsing.
-- **Call Records & History (`Call History`):** Stores up to 50 structured JSON records and timestamped transcripts in `localStorage` across page reloads (`Ctrl + R`), deriving verified order IDs, cancellations, tools used, and handoffs from server events.
-- **Manager Dashboard (`Manager Dashboard` — Section 4 Option A):** Summarizes `Voice Calls Handled`, `Share Resolved`, `Top Call Reasons`, separated `Failed starts` and `Typed chats`, and clickable `Calls Needing Follow-Up` items that open the exact call in `Call History`.
-- **Testing Helpers:** `Demo Orders (6)` card with sample phone digits and `Reset demo data`, plus a standalone `Speech Diagnostics` tab.
+1. Install dependencies: `npm install`
+2. Copy `.env.example` to `.env` and set `GEMINI_API_KEY` (server-only, never `VITE_`).
+3. Run locally with API routes: `npx vercel dev` *(plain `npm run dev` serves only the frontend without `/api/*`)*.
+4. Open the printed URL in Chrome, click **Start Call**, and allow microphone access.
 
----
+Checks: `npm test` (`124/124` passing), `npm run lint` (`oxlint`: `0` warnings/errors, `45` files), `npm run build` (`tsc -b && vite build`). Deploy on Vercel using `vercel.json` with `GEMINI_API_KEY` configured in Project Settings (`/api/status` and `/api/orders-health` verified live).
 
-## Why I Picked Option A (Manager Dashboard)
-
-Aura's support manager already controls how Aria speaks in the Voice Control Panel and opens individual calls in Call History. Adding the **Manager Dashboard** turns those saved server-verified call records into one overview screen—resolution rate, top reasons people call, separate failed/typed counts, and clickable follow-up items—without needing a database or extra logins.
-
----
-
-## Technology Stack & Request Flow
+## Architecture
 
 ```mermaid
 flowchart LR
-  Mic["Chrome SpeechRecognition (en-IN / hi-IN)"] --> Loop["VoiceConversationController & RecognitionSupervisor"]
-  UI["React UI (CallPanel + ControlPanel)"] --> Loop
-  Loop -->|"POST /api/chat + HMAC sessionToken"| API["Vercel Serverless (/api/chat)"]
-  API -->|"Tools + Section 5 Prompt"| Gemini["Gemini (3.1 Flash-Lite + 1.2s backup race to 3.5 Flash-Lite)"]
-  API -->|"Verify & Enforce Rules"| Shared["shared/ TypeScript (orders, orderTools, spokenNumbers, localizedReplies)"]
-  API -->|"Reply + Server Events + Token"| Loop
-  Loop -->|"SpeechSynthesis (Female Allowlist)"| Speaker["Customer Speaker"]
-  UI <--> Store[("Browser localStorage: Orders, Settings, 50 Call Records")]
-  Store --> Dash["Call History & Manager Dashboard"]
+  Mic["Chrome Mic (SpeechRecognition)"] --> Loop["Voice Loop (src/call/voiceLoop.ts)"]
+  Loop -->|"POST /api/chat + HMAC token"| API["Vercel Serverless (/api/chat)"]
+  API -->|"Tools + Section 5 Prompt"| Gemini["Gemini (3.1 Flash-Lite + 1.2s backup 3.5)"]
+  API -->|"Verify & Enforce Rules"| Rules["shared/ (orders, orderTools, spokenNumbers, replies)"]
+  API -->|"Verified Reply + Events"| Loop
+  Loop -->|"SpeechSynthesis (Female Voices)"| Speaker["Speaker"]
+  Loop <--> Store[("localStorage: Orders, Settings, 50 Calls")]
+  Store --> UI["Call History & Manager Dashboard"]
 ```
 
-- **Frontend:** React 19, TypeScript, Vite (`npm run build` runs `tsc -b && vite build`).
-- **Backend:** Vercel Serverless Functions (`api/chat.ts`, `api/status.ts`, `api/orders-health.ts`) using `GEMINI_API_KEY` strictly on the server.
-- **AI Models:** Primary `gemini-3.1-flash-lite` with a `1,200 ms` delayed parallel backup race (`BACKUP_HEDGE_DELAY_MS`) and failover to `gemini-3.5-flash-lite` inside an `8.5 s` server budget.
-- **Speech & Browser Storage:** Chrome Web Speech API + `localStorage`.
-- **Testing & Lint:** Node `node --test` (runs TypeScript test files natively on Node >= `22.18.0`), `oxlint`, and `tsc --noEmit`.
+- **Server-enforced tools & rules (`api/_lib/chatHandler.ts`, `shared/`):** `get_order_details` verifies order ID + last 4 digits (with English/Hindi spoken-number parsing) and issues an HMAC `sessionToken`; `cancel_order` enforces `Processing`-only rules and prior-turn confirmation on the server; `transfer_to_human` asks once for verification on damaged items before checking 48-hour rules; reply guards block invented cancellations, returns, or unconfigured discounts.
+- **Voice loop (`src/call/voiceLoop.ts`, `src/speech/`):** Hands-free turns with `500 ms` settle buffer + overlap merging, `10 s` silence check-in and polite hangup, female voice allowlist (`Google हिन्दी` for Hindi/Hinglish; `Microsoft Heera` / female EN voice), continuous barge-in, and `4,000 ms` post-TTS echo filtering.
 
----
+| Area | Location |
+|---|---|
+| Call UI, controls, history & diagnostics | `src/components/` |
+| Voice loop, echo filter & voice selection | `src/call/`, `src/speech/` |
+| API routes, Gemini failover & HMAC sessions | `api/`, `api/_lib/` |
+| Shared orders, policies & localization | `shared/` |
+| Call records & dashboard metrics | `src/records/`, `src/dashboard/` |
 
-## Voice, Language & Verification Details
+## Section 4 — Option A: Manager Dashboard
 
-### Voice & Language Routing
-- **Mic startup locale:** `English` and `Auto-detect` start recognition in `en-IN`; `Hindi` and `Hinglish` start in `hi-IN`.
-- **Mid-call switching:** In `Auto-detect`, once Aria detects a Hindi or Hinglish turn (including conservative Devanagari-English lexical cues when Chrome transcribes Hinglish in Devanagari), the mic switches to `hi-IN` automatically when returning to `Listening`. Callers can also flip `en-IN` ↔ `hi-IN` anytime using the **Mic** toggle.
-- **Explicit Hinglish mode:** Always replies in Hinglish even when Chrome `hi-IN` transcribes words in Devanagari script.
-- **Utterance buffering (`src/call/voiceLoop.ts`):** Normal completed utterances flush after `500 ms` (`UTTERANCE_SETTLE_MS`), while active trailing interim speech holds briefly inside bounded limits (`6,000 ms` `UTTERANCE_MAX_WAIT_MS`, `2,500 ms` `STALLED_INTERIM_MS`) and merges boundary overlaps instead of splitting sentences mid-phrase.
+Aura's support manager already tunes how Aria speaks and inspects individual transcripts. I chose the **Manager Dashboard** because turning saved, server-derived call records into `Voice Calls Handled`, `Share Resolved` (`resolvedCount / voiceCallsHandled`, forcing silence-only calls to `UNRESOLVED` in the denominator), `Top Call Reasons`, and clickable follow-ups helps managers act without adding databases or logins.
 
-### Order Verification, Cancellation Safety & Business Rules
-All policies live in `shared/orders.ts`, `shared/orderTools.ts`, and `api/_lib/chatHandler.ts`:
-- **Verify first (`get_order_details`):** No customer or order details are returned until `orderId` and the last 4 phone digits match (supporting spoken digits like `"one zero three"`, `"double one seven seven"`, and Hindi number words). Verified orders are stored in an HMAC-signed `sessionToken` tied to `callSessionId`. Remembering an unverified order ID across turns never treats it as verified.
-- **Safe cancellation (`cancel_order`):** Only `Processing` orders (`ORD-103`) can be cancelled, and only after Aria repeats the order and gets an explicit affirmative reply on the next turn (`"haan, mat karo"` cancels nothing). `Shipped` (`ORD-105`) and `Out for Delivery` (`ORD-101`) orders are refused in code with door-refusal guidance.
-- **Store policies:**
-  - **Shipping:** Free at `₹499` and above; `₹50` below `₹499` (`3–5 business days`).
-  - **Cash on Delivery:** Available up to `₹2,500` (cash or UPI at delivery).
-  - **Returns:** Within `7 days` of delivery for unopened, unused items in original packaging (`ORD-104` eligible if unopened; `ORD-102` delivered `14 days ago` refused).
-  - **Damaged items:** Ask once for order ID + last 4 phone digits to check delivery timing. Within `48 hours` with photos (`ORD-106`) → `transfer_to_human`; past `48 hours` (`ORD-104` delivered `3 days ago`) → explain 48-hour rule without promising replacement, and offer `transfer_to_human`.
-  - **Discounts, medical & off-topic:** Default response states there is no active offer unless the manager added one in Custom instructions; no medical advice (suggest a doctor); off-topic prompts steer back to Aura Skincare.
-- **6 mock orders (`shared/orders.ts`):** `ORD-101` (`Out for Delivery`), `ORD-102` (`Delivered` 14d ago), `ORD-103` (`Processing`), `ORD-104` (`Delivered` 3d ago), `ORD-105` (`Shipped`), and `ORD-106` (`Delivered` yesterday), with dates calculated dynamically relative to `Date.now()`.
+## Known Limitations
 
----
-
-## Manager Dashboard & Call History
-
-- Connected `voice` and `voice_and_typed` records count toward `Voice Calls Handled`. Attempts that failed to start (`failed_start`) and `typed`-only sessions are excluded and shown separately.
-- Calls with no customer speech—including silence-ended calls—stay in the `Voice Calls Handled` denominator and appear under `Calls Needing Follow-Up`, but are forced to `UNRESOLVED` so `Share Resolved` (`resolvedCount / voiceCallsHandled`) never counts silent calls as resolved.
-- Clicking any follow-up row opens the matching record in `Call History` with full timestamped transcript and structured JSON.
-
----
-
-## Local Setup & Commands
-
-### Prerequisites
-- **Node.js `>= 22.18.0`**
-- **Google Chrome** (for `SpeechRecognition` and `SpeechSynthesis`)
-- A **Gemini API key** (`GEMINI_API_KEY`)
-
-### Environment Variables (`.env.example`)
-Create `.env` in the project root with:
-```env
-GEMINI_API_KEY=your_gemini_api_key_here
-```
-
-### Install & Run Locally
-```bash
-git clone https://github.com/vishalsahanipvppcoe/DataStraw_aria-voice-agent.git
-cd DataStraw_aria-voice-agent
-npm install
-npx vercel dev
-```
-Use `npx vercel dev` (not plain `npm run dev`) so `/api/status`, `/api/chat`, and `/api/orders-health` run locally alongside the Vite frontend. Open the printed `localhost` URL in Google Chrome.
-
-### Testing, Linting & Build
-On Windows PowerShell (or run `npm` directly on macOS/Linux):
-```powershell
-npm.cmd test   # 124/124 unit tests passing (node --test)
-npm.cmd run lint   # Oxlint: 0 warnings, 0 errors across 45 files
-npm.cmd run build  # tsc -b && vite build
-```
-Deployment uses `vercel.json` (`buildCommand: "npm run build"`, `outputDirectory: "dist"`) with `GEMINI_API_KEY` set in Vercel Project Settings. Production endpoints `/api/status` and `/api/orders-health` and the latest bundle (`index-9j55Qe_Y.js`) are verified on `https://data-straw-aria-voice-agent.vercel.app/`.
-
----
-
-## Honest Limitations & Known Issues
-
-1. **Response latency is above 2 seconds (`OPEN`):** Live voice replies generally take more than the `< 1.5–2 s` target (up to `~7.6 s` in earlier tests) due to the `500 ms` pause buffer, serverless round-trip, Gemini inference, and Chrome TTS startup.
-2. **Chrome STT opening-word and digit accuracy (`OPEN`):** Chrome `SpeechRecognition` intermittently clips opening words or mishears digits (`"499"` → `"99"`, `"one zero one"` → `"one zero"`).
-3. **Google remote voice speed & Hindi voice limits:** On Windows Chrome, only `Google हिन्दी` is available as an approved Hindi female voice, and remote `Google` voices show subtler speed changes between `0.7x` and `1.3x` than local voices like `Microsoft Heera`. Speed changes apply cleanly from the next reply.
-4. **Initial Hindi recognition in `Auto-detect`:** Because `Auto-detect` starts in `en-IN` before switching on detected Hindi/Hinglish replies, speaking Devanagari Hindi immediately works more reliably when `Hindi` or `Hinglish` is selected or the mid-call **Mic** toggle is flipped.
-5. **Barge-in & speaker echo (`PARTIAL` — audio stop `UNVERIFIED`):** Live tests confirmed multi-word interruptions and Hinglish stop phrases are transcribed and answered, **but immediate audio cutoff while TTS is speaking was not conclusively verified by listening check (`UNVERIFIED`)**. A single `"Stop"` over laptop speakers can still be missed (`bargeInFilter.ts` filters Devanagari/English echo, Aria digits, and high-overlap echoes, though headphones remain more reliable on loud speakers).
-6. **Single-browser storage & Gemini quota:** Settings, demo orders, and up to 50 call records live only in one browser's `localStorage`, and free-tier Gemini limits (`15 RPM / 500 RPD`) cap concurrent traffic.
+- **Response latency (`> 2 s`):** End-to-end Chrome replies exceed the `< 1.5–2 s` target (up to `~7.6 s` in earlier tests) due to the `500 ms` settle buffer, serverless round-trip, Gemini inference, and Chrome TTS startup.
+- **Chrome speech & language quirks (`OPEN`):** Chrome `SpeechRecognition` intermittently clips opening words or mishears digits (`"499"` → `"99"`). `Auto-detect` starts in `en-IN` and switches on detected Hindi/Hinglish, so speaking Devanagari immediately works best with `Hindi`/`Hinglish` selected or the mid-call **Mic** toggle.
+- **Voice & speed nuance:** Windows Chrome provides one approved Hindi female voice (`Google हिन्दी`), and remote Google TTS voices vary speed more subtly between `0.7x` and `1.3x` than local voices like `Microsoft Heera`.
+- **Barge-in & speakers (`UNVERIFIED` audio cutoff):** Live tests confirmed Aria transcribes and answers interruptions, **but immediate cutoff of playing audio was not conclusively verified by listening check (`UNVERIFIED`)**. A lone `"Stop"` over speakers can still be missed; headphones are more reliable.
+- **Single-browser state & free-tier quota:** Demo orders, settings, and up to 50 calls live only in one browser's `localStorage`, and `GEMINI_API_KEY` free-tier limits (`15 RPM / 500 RPD`) bound concurrent load.
