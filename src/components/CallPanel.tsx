@@ -141,6 +141,25 @@ export function CallPanel({
 
   const controllerRef = useRef<VoiceConversationController | null>(null);
   const autoEndRef = useRef<() => void>(() => undefined);
+  const savedCallSessionKeysRef = useRef<Set<string>>(new Set());
+
+  const persistActiveCallOnce = useCallback(() => {
+    const controller = controllerRef.current;
+    if (!controller?.isActive()) {
+      return;
+    }
+    const source = controller.exportCallSnapshot();
+    const sessionKey = source.callSessionId || source.startedAtIso;
+    if (savedCallSessionKeysRef.current.has(sessionKey)) {
+      return;
+    }
+    savedCallSessionKeysRef.current.add(sessionKey);
+    const existing = loadCallRecords().records;
+    const record = buildStructuredCallRecord({ existingRecords: existing, source });
+    const saved = saveCallRecord(record);
+    setLastCallRecord(record);
+    onCallRecordsChange?.(saved.records, saved.storageWarning);
+  }, [onCallRecordsChange]);
 
   const approvedFemaleVoices = useMemo(() => getApprovedFemaleVoices(voices), [voices]);
 
@@ -320,11 +339,22 @@ export function CallPanel({
     controllerRef.current = controller;
 
     return () => {
+      persistActiveCallOnce();
       controller.endSession();
       controllerRef.current = null;
       supervisorRef.current = null;
     };
-  }, [capabilities.hasSynthesis]);
+  }, [capabilities.hasSynthesis, persistActiveCallOnce]);
+
+  useEffect(() => {
+    const handlePageHide = () => {
+      persistActiveCallOnce();
+    };
+    window.addEventListener('pagehide', handlePageHide);
+    return () => {
+      window.removeEventListener('pagehide', handlePageHide);
+    };
+  }, [persistActiveCallOnce]);
 
   const runServerCheck = useCallback(async () => {
     setServerProbe((prev) => ({ checking: true, result: prev.result }));
@@ -353,12 +383,7 @@ export function CallPanel({
   const handleStartCall = useCallback(() => {
     const existingController = controllerRef.current;
     if (existingController?.isActive() && existingController.isTextSessionActive()) {
-      const source = existingController.exportCallSnapshot();
-      const existing = loadCallRecords().records;
-      const record = buildStructuredCallRecord({ existingRecords: existing, source });
-      const saved = saveCallRecord(record);
-      setLastCallRecord(record);
-      onCallRecordsChange?.(saved.records, saved.storageWarning);
+      persistActiveCallOnce();
       existingController.endSession();
     }
 
@@ -420,25 +445,17 @@ export function CallPanel({
           onCallRecordsChange?.(saved.records, saved.storageWarning);
         }
       });
-  }, [coordinator, hasSpeechSupport, onCallRecordsChange]);
+  }, [coordinator, hasSpeechSupport, onCallRecordsChange, persistActiveCallOnce]);
 
   const handleEndCall = useCallback(() => {
-    const controller = controllerRef.current;
-    if (controller?.isActive()) {
-      const source = controller.exportCallSnapshot();
-      const existing = loadCallRecords().records;
-      const record = buildStructuredCallRecord({ existingRecords: existing, source });
-      const saved = saveCallRecord(record);
-      setLastCallRecord(record);
-      onCallRecordsChange?.(saved.records, saved.storageWarning);
-    }
-    controller?.endSession();
+    persistActiveCallOnce();
+    controllerRef.current?.endSession();
     setTextSessionActive(false);
     setInterimText('');
     coordinator.endCall((next) => {
       setSnapshot(next);
     });
-  }, [coordinator, onCallRecordsChange]);
+  }, [coordinator, persistActiveCallOnce]);
 
   useEffect(() => {
     autoEndRef.current = handleEndCall;

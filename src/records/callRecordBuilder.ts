@@ -117,6 +117,12 @@ export function buildStructuredCallRecord(params: {
 
   const errorEvents = source.serverEvents.filter((ev) => !ev.ok);
   const successEvents = source.serverEvents.filter((ev) => ev.ok);
+  const lastSuccessEvent =
+    successEvents.length > 0 ? successEvents[successEvents.length - 1] : null;
+  const hasUnconfirmedPendingCancel =
+    serverCancelledIds.length === 0 &&
+    typeof lastSuccessEvent?.pendingCancelOrderId === 'string' &&
+    lastSuccessEvent.pendingCancelOrderId.length > 0;
   const customerMessages = source.transcript.filter((m) => m.speaker === 'customer');
   const customerText = customerMessages.map((m) => m.text).join(' ');
 
@@ -133,7 +139,7 @@ export function buildStructuredCallRecord(params: {
   ) {
     resolution_status = 'FAILED';
     end_reason = 'dropped_error';
-  } else if (customerMessages.length === 0) {
+  } else if (customerMessages.length === 0 || hasUnconfirmedPendingCancel) {
     resolution_status = 'UNRESOLVED';
   } else if (successEvents.length > 0) {
     resolution_status = 'RESOLVED';
@@ -156,16 +162,18 @@ export function buildStructuredCallRecord(params: {
   } else if (serverCancelledIds.length > 0) {
     const cancelledId = serverCancelledIds[serverCancelledIds.length - 1];
     call_summary = `Customer verified ${cancelledId} and cancelled the Processing order.`;
+  } else if (hasUnconfirmedPendingCancel && lastSuccessEvent?.pendingCancelOrderId) {
+    call_summary = `Customer verified ${lastSuccessEvent.pendingCancelOrderId} and requested cancellation, but ended before confirming.`;
   } else if (customer_verified && order_id) {
     call_summary = `Customer verified ${order_id} and received order details.`;
   } else if (resolution_status === 'FAILED') {
     const lastErr = errorEvents[errorEvents.length - 1]?.error ?? 'AI service error.';
     call_summary = `Call encountered an unhandled error: ${lastErr}`;
   } else if (source.endedBySilence) {
-    call_summary =
-      customerMessages.length === 0
-        ? 'Caller remained silent; Aria checked in once and ended the call politely.'
-        : 'Caller stopped responding; Aria checked in once and ended the call politely.';
+    const firstTopic = customerMessages[0]?.text.trim();
+    call_summary = firstTopic
+      ? `Caller asked about "${firstTopic.slice(0, 80)}${firstTopic.length > 80 ? '...' : ''}", later went silent, and Aria ended the call politely after one check-in.`
+      : 'Caller remained silent; Aria checked in once and ended the call politely.';
   } else if (customerMessages.length === 0) {
     call_summary = 'Caller ended the call before speaking.';
   } else {

@@ -13,6 +13,7 @@ import {
   type VoiceSettings,
 } from '../settings/voiceSettings.ts';
 import {
+  getCallLimitGoodbyeText,
   getConnectionErrorSpeech,
   getGreetingText,
   getSilenceCheckInText,
@@ -35,6 +36,8 @@ export const UTTERANCE_MAX_WAIT_MS = 6000;
 export const SILENCE_CHECKIN_MS = 10000;
 export const SILENCE_HANGUP_MS = 10000;
 export const SILENCE_RESTART_CAP = 15;
+export const MAX_CALL_TURNS = 20;
+export const MAX_CALL_DURATION_MS = 10 * 60 * 1000;
 export const DEFAULT_STT_LANG = 'en-IN';
 
 export interface ChatTurnPayload {
@@ -63,6 +66,7 @@ export interface CallServerEvent {
   ok: boolean;
   verifiedOrderId: string | null;
   cancelledOrderId: string | null;
+  pendingCancelOrderId?: string | null;
   toolsUsed: string[];
   handoff: HumanHandoffRecord | null;
   detectedLanguage: SupportedReplyLanguage | null;
@@ -70,6 +74,7 @@ export interface CallServerEvent {
 }
 
 export interface CallRecordSnapshotSource {
+  callSessionId?: string;
   startedAtIso: string;
   endedAtIso: string;
   transcript: ConversationMessage[];
@@ -1007,6 +1012,8 @@ export interface VoiceConversationCallbacks {
   resumeDelayMs?: number;
   silenceCheckInMs?: number;
   silenceHangupMs?: number;
+  maxTurnsPerCall?: number;
+  maxCallDurationMs?: number;
   onAutoEndCall?: () => void;
   nowMs?: () => number;
   onStatusChange: (status: 'Listening' | 'Thinking' | 'Speaking' | 'Resuming mic' | 'Idle') => void;
@@ -1049,10 +1056,13 @@ export class VoiceConversationController {
   private previewing = false;
   private resumeTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
   private silenceTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+  private callDurationTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
   private silenceCheckInSent = false;
   private autoEndingCall = false;
   private autoEndNotified = false;
   private endedBySilence = false;
+  private customerTurnsInCall = 0;
+  private callDurationExceeded = false;
   private processingTurn = false;
   private callSessionId = '';
   private sessionToken: string | null = null;
@@ -1105,11 +1115,55 @@ export class VoiceConversationController {
     }, delayMs);
   }
 
+  private clearCallDurationTimer() {
+    if (this.callDurationTimer !== null) {
+      globalThis.clearTimeout(this.callDurationTimer);
+      this.callDurationTimer = null;
+    }
+  }
+
+  private armCallDurationTimer(myGen: number) {
+    this.clearCallDurationTimer();
+    const maxDurationMs = this.cb.maxCallDurationMs ?? MAX_CALL_DURATION_MS;
+    if (!this.active || !this.voiceEnabled || maxDurationMs <= 0) {
+      return;
+    }
+    this.callDurationTimer = globalThis.setTimeout(() => {
+      this.callDurationTimer = null;
+      if (!this.active || this.generation !== myGen || this.autoEndingCall) {
+        return;
+      }
+      this.callDurationExceeded = true;
+      if (!this.processingTurn && this.activeTts === null && !this.previewing) {
+        this.triggerCallLimitEnd(myGen);
+      }
+    }, maxDurationMs);
+  }
+
+  private triggerCallLimitEnd(myGen: number) {
+    if (!this.active || this.generation !== myGen || this.autoEndingCall) {
+      return;
+    }
+    const liveSettings = this.cb.getVoiceSettings?.() ?? DEFAULT_VOICE_SETTINGS;
+    const promptLanguage =
+      liveSettings.language !== 'Auto-detect' ? liveSettings.language : this.detectedLanguage;
+    this.autoEndingCall = true;
+    this.clearSilenceTimer();
+    const wrapUpText = getCallLimitGoodbyeText(promptLanguage);
+    this.addMessage('aria', wrapUpText, { kind: 'reply' });
+    this.history = capConversationHistory(
+      [...this.history, { role: 'model', text: wrapUpText }],
+      MAX_CLIENT_HISTORY_TURNS,
+    );
+    this.speakReply(myGen, wrapUpText, null, null, { endCallOnComplete: true });
+  }
+
   private handleCustomerSpeechActivity() {
     if (!this.active || !this.voiceEnabled || this.autoEndingCall) {
       return;
     }
     this.silenceCheckInSent = false;
+    this.endedBySilence = false;
     if (!this.processingTurn && !this.activeTts && !this.previewing) {
       this.armSilenceTimerIfListening();
     } else {
@@ -1181,6 +1235,7 @@ export class VoiceConversationController {
     this.processingTurn = false;
     this.autoEndingCall = false;
     this.silenceCheckInSent = false;
+    this.endedBySilence = false;
     if (this.resumeTimer !== null) {
       globalThis.clearTimeout(this.resumeTimer);
       this.resumeTimer = null;
@@ -1308,6 +1363,7 @@ export class VoiceConversationController {
   exportCallSnapshot(): CallRecordSnapshotSource {
     const liveSettings = this.cb.getVoiceSettings?.() ?? DEFAULT_VOICE_SETTINGS;
     return {
+      callSessionId: this.callSessionId,
       startedAtIso: this.startedAtIso || new Date().toISOString(),
       endedAtIso: new Date().toISOString(),
       transcript: [...this.messages],
@@ -1353,7 +1409,10 @@ export class VoiceConversationController {
     this.autoEndingCall = false;
     this.autoEndNotified = false;
     this.endedBySilence = false;
+    this.customerTurnsInCall = 0;
+    this.callDurationExceeded = false;
     this.clearSilenceTimer();
+    this.clearCallDurationTimer();
     this.callSessionId =
       globalThis.crypto?.randomUUID?.() ??
       `call-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -1382,6 +1441,7 @@ export class VoiceConversationController {
     }
 
     // Arm supervisor paused while fixed greeting speaks, then resume listening cleanly.
+    this.armCallDurationTimer(myGen);
     this.cb.supervisor.startCallListening({ startPaused: true });
     this.speakReply(myGen, greetingText, null, null);
   }
@@ -1419,6 +1479,13 @@ export class VoiceConversationController {
     }
 
     const myGen = this.generation;
+    const maxTurns = this.cb.maxTurnsPerCall ?? MAX_CALL_TURNS;
+    if (this.customerTurnsInCall >= maxTurns || this.callDurationExceeded) {
+      this.addMessage('customer', trimmed);
+      this.triggerCallLimitEnd(myGen);
+      return;
+    }
+    this.customerTurnsInCall += 1;
     const nowFn = this.cb.nowMs ?? (() => performance.now());
     const lastWordsAt = speechEndAt ?? nowFn();
 
@@ -1541,6 +1608,7 @@ export class VoiceConversationController {
       ok: true,
       verifiedOrderId: outcome.verifiedOrderId ?? null,
       cancelledOrderId: outcome.cancelledOrderId ?? null,
+      pendingCancelOrderId: outcome.pendingCancelOrderId ?? null,
       toolsUsed: outcome.toolsUsed ?? [],
       handoff: outcome.handoff ?? null,
       detectedLanguage: outcome.detectedLanguage ?? this.detectedLanguage,
@@ -1575,6 +1643,7 @@ export class VoiceConversationController {
     this.silenceCheckInSent = false;
     this.autoEndingCall = false;
     this.clearSilenceTimer();
+    this.clearCallDurationTimer();
     this.sessionToken = null;
     this.callSessionId = '';
     this.verifiedOrderId = null;
@@ -1736,6 +1805,10 @@ export class VoiceConversationController {
         this.processingTurn = false;
         if (options?.endCallOnComplete) {
           this.notifyAutoEndOnce(myGen);
+          return;
+        }
+        if (this.callDurationExceeded && !this.autoEndingCall) {
+          this.triggerCallLimitEnd(myGen);
           return;
         }
         if (this.cb.supervisor.isRecognitionRunning()) {

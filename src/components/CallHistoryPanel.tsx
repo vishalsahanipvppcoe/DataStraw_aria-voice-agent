@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { formatChannelLabel } from '../dashboard/dashboardMetrics.ts';
 import type { StructuredCallRecord } from '../records/callStorage.ts';
 
@@ -120,8 +120,16 @@ export function CallHistoryPanel({
   const [internalSelectedCallId, setInternalSelectedCallId] = useState<string | null>(
     () => records[0]?.call_id ?? null,
   );
+  const detailRef = useRef<HTMLDivElement | null>(null);
   const effectiveSelectedCallId =
     controlledSelectedCallId !== undefined ? controlledSelectedCallId : internalSelectedCallId;
+
+  useEffect(() => {
+    if (controlledSelectedCallId) {
+      detailRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, [controlledSelectedCallId]);
+
   const handleSelect = (callId: string) => {
     setInternalSelectedCallId(callId);
     onSelectCallId?.(callId);
@@ -183,7 +191,11 @@ export function CallHistoryPanel({
             })}
           </ul>
 
-          {activeRecord && <CallRecordDetailCard record={activeRecord} />}
+          {activeRecord && (
+            <div ref={detailRef}>
+              <CallRecordDetailCard record={activeRecord} />
+            </div>
+          )}
         </div>
       )}
     </section>

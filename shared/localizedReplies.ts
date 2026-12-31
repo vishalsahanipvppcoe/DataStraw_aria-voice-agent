@@ -342,3 +342,14 @@ export function getSilenceGoodbyeText(language: VoiceLanguageSetting): string {
       return "I haven't heard from you, so I'll close this call now. Do call us again whenever you need help.";
   }
 }
+
+export function getCallLimitGoodbyeText(language: VoiceLanguageSetting): string {
+  switch (language) {
+    case 'Hindi':
+      return 'हम इस डेमो कॉल की अधिकतम सीमा तक पहुँच गए हैं। कृपया आगे की सहायता के लिए दोबारा कॉल करें या ह्यूमन सपोर्ट से जुड़ें। नमस्ते!';
+    case 'Hinglish':
+      return 'Hum is demo call ki maximum limit tak pahunch gaye hain. Aage ki help ke liye please dobara call karein ya human support se baat karein. Namaste!';
+    default:
+      return 'We have reached the maximum length for this demo call. Please start a new call if you need anything else. Take care!';
+  }
+}

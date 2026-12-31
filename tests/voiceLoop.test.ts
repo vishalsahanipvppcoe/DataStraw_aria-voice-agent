@@ -1521,3 +1521,107 @@ test('Task 2.6 silence timer runs only while Listening, ignores no-speech mic re
   assert.strictEqual(controller.isActive(), false);
   assert.strictEqual(controller.exportCallSnapshot().endedBySilence, true);
 });
+
+test('Task 7.2 call turn and duration caps wrap up politely without calling Gemini beyond limit', async () => {
+  let apiCalls = 0;
+  let autoEndCount = 0;
+  const spoken: string[] = [];
+
+  const supervisor = new RecognitionSupervisor({
+    createRecognition: (h) => ({
+      start: () => h.onStart(),
+      stop: () => h.onEnd(),
+      abort: () => undefined,
+    }),
+    onListeningChange: () => undefined,
+    onFinalTranscript: () => undefined,
+    onInterimTranscript: () => undefined,
+    onMicStatus: () => undefined,
+  });
+
+  const controller = new VoiceConversationController({
+    supervisor,
+    resumeDelayMs: 5,
+    maxTurnsPerCall: 2,
+    getTtsDriverForText: () => ({
+      rate: 1.1,
+      warning: null,
+      driver: {
+        speakChunk: (text, h) => {
+          spoken.push(text);
+          h.onStart();
+          h.onEnd();
+        },
+        cancel: () => undefined,
+      },
+    }),
+    fetchImpl: async () => {
+      apiCalls += 1;
+      return Response.json({
+        ok: true,
+        reply: `Reply ${apiCalls}.`,
+        model: 'gemini-3.1-flash-lite',
+        fallbackUsed: false,
+        serverLatencyMs: 25,
+      });
+    },
+    onStatusChange: () => undefined,
+    onMessagesChange: () => undefined,
+    onError: () => undefined,
+    onWarning: () => undefined,
+    onLatencyUpdate: () => undefined,
+    onAutoEndCall: () => {
+      autoEndCount += 1;
+      controller.endSession();
+    },
+  });
+
+  controller.startSession();
+  await new Promise((r) => setTimeout(r, 10));
+  await controller.handleFinalTranscript('Turn 1 question', 100);
+  await new Promise((r) => setTimeout(r, 10));
+  await controller.handleFinalTranscript('Turn 2 question', 200);
+  await new Promise((r) => setTimeout(r, 10));
+  await controller.handleFinalTranscript('Turn 3 over limit', 300);
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.strictEqual(apiCalls, 2);
+  assert.strictEqual(autoEndCount, 1);
+  assert.strictEqual(controller.isActive(), false);
+  assert.ok(spoken.some((text) => /maximum length/i.test(text)));
+
+  // Duration cap also ends cleanly when no turn is in flight
+  autoEndCount = 0;
+  spoken.length = 0;
+  const timedController = new VoiceConversationController({
+    supervisor,
+    resumeDelayMs: 5,
+    maxCallDurationMs: 60,
+    getTtsDriverForText: () => ({
+      rate: 1.1,
+      warning: null,
+      driver: {
+        speakChunk: (text, h) => {
+          spoken.push(text);
+          h.onStart();
+          h.onEnd();
+        },
+        cancel: () => undefined,
+      },
+    }),
+    onStatusChange: () => undefined,
+    onMessagesChange: () => undefined,
+    onError: () => undefined,
+    onWarning: () => undefined,
+    onLatencyUpdate: () => undefined,
+    onAutoEndCall: () => {
+      autoEndCount += 1;
+      timedController.endSession();
+    },
+  });
+  timedController.startSession();
+  await new Promise((r) => setTimeout(r, 100));
+  assert.strictEqual(autoEndCount, 1);
+  assert.strictEqual(timedController.isActive(), false);
+  assert.ok(spoken.some((text) => /maximum length/i.test(text)));
+});

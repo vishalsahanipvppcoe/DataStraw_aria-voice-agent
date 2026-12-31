@@ -36,8 +36,49 @@ export const MAX_REQUEST_BYTES = 24000;
 export const PRIMARY_TIMEOUT_MS = 3000;
 export const BACKUP_TIMEOUT_MS = 5000;
 export const SERVER_CHAT_BUDGET_MS = 8500;
+export const MAX_REQUESTS_PER_WINDOW = 12;
+export const RATE_LIMIT_WINDOW_MS = 60_000;
+const MAX_RATE_LIMIT_BUCKETS = 500;
 
 export const MAX_LOCAL_CANCELLED_IDS = 20;
+
+const sessionRateBuckets = new Map<string, number[]>();
+
+export function resetRateLimitBuckets() {
+  sessionRateBuckets.clear();
+}
+
+export function checkSessionRateLimit(params: {
+  callSessionId: string;
+  nowMs: number;
+  maxRequests?: number;
+  windowMs?: number;
+}): boolean {
+  const maxRequests = params.maxRequests ?? MAX_REQUESTS_PER_WINDOW;
+  const windowMs = params.windowMs ?? RATE_LIMIT_WINDOW_MS;
+  const cutoff = params.nowMs - windowMs;
+
+  if (sessionRateBuckets.size > MAX_RATE_LIMIT_BUCKETS) {
+    for (const [key, timestamps] of sessionRateBuckets.entries()) {
+      const kept = timestamps.filter((t) => t > cutoff);
+      if (kept.length === 0) {
+        sessionRateBuckets.delete(key);
+      } else {
+        sessionRateBuckets.set(key, kept);
+      }
+    }
+  }
+
+  const existing = sessionRateBuckets.get(params.callSessionId) ?? [];
+  const recent = existing.filter((t) => t > cutoff);
+  if (recent.length >= maxRequests) {
+    sessionRateBuckets.set(params.callSessionId, recent);
+    return false;
+  }
+  recent.push(params.nowMs);
+  sessionRateBuckets.set(params.callSessionId, recent);
+  return true;
+}
 
 export interface ChatTurn {
   role: 'user' | 'model';
@@ -113,6 +154,8 @@ export interface HandleChatOptions {
   serverBudgetMs?: number;
   nowMs?: () => number;
   wallClockMs?: () => number;
+  maxRequestsPerWindow?: number;
+  rateLimitWindowMs?: number;
 }
 
 const ORDER_TOOLS = {
@@ -717,6 +760,28 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
     lastDetectedLanguage: sessionState.lastDetectedLanguage ?? null,
   });
   sessionState.lastDetectedLanguage = targetLanguage;
+
+  if (
+    !checkSessionRateLimit({
+      callSessionId: validation.value.callSessionId,
+      nowMs: wallNowMs,
+      maxRequests: options.maxRequestsPerWindow,
+      windowMs: options.rateLimitWindowMs,
+    })
+  ) {
+    console.warn('[api/chat] request failed', {
+      httpStatus: 429,
+      serverLatencyMs: Math.max(0, Math.round(nowFn() - startPerfMs)),
+      stage: 'rate_limit',
+    });
+    return {
+      httpStatus: 429,
+      body: {
+        ok: false,
+        error: getServerChatErrorText('RATE_LIMIT', targetLanguage),
+      },
+    };
+  }
 
   // Update rememberedOrderId ONLY from explicit IDs spoken in the current message.
   // A newly spoken ID replaces the previous rememberedOrderId and NEVER counts as verification.

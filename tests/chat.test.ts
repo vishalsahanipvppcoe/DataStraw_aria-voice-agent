@@ -8,6 +8,7 @@ import {
   PRIMARY_TIMEOUT_MS,
   SERVER_CHAT_BUDGET_MS,
   handleChatRequest,
+  resetRateLimitBuckets,
   validateChatRequest,
 } from '../api/_lib/chatHandler.ts';
 import {
@@ -953,4 +954,54 @@ test('customInstructions validates length, carries promotional offers when set, 
     assert.match(adversarialCancel.body.reply, /can't cancel/i);
     assert.match(adversarialCancel.body.reply, /refuse .*at your door/i);
   }
+});
+
+test('Task 7.2 session rate limiter returns 429 cleanly after cap and resets after window expires', async () => {
+  resetRateLimitBuckets();
+  let wallMs = 5_000_000;
+  let fetchCalls = 0;
+
+  const mockFetch: typeof fetch = async () => {
+    fetchCalls += 1;
+    return Response.json({
+      candidates: [{ content: { parts: [{ text: 'Shipping is free above ₹499.' }] } }],
+    });
+  };
+
+  for (let i = 0; i < 2; i += 1) {
+    const okRes = await handleChatRequest({
+      rawBody: { message: `Shipping question ${i}`, callSessionId: 'call-rate-1' },
+      apiKey: 'test-key',
+      fetchImpl: mockFetch,
+      wallClockMs: () => wallMs,
+      maxRequestsPerWindow: 2,
+      rateLimitWindowMs: 60_000,
+    });
+    assert.strictEqual(okRes.httpStatus, 200);
+  }
+
+  const limitedRes = await handleChatRequest({
+    rawBody: { message: 'One too many', callSessionId: 'call-rate-1' },
+    apiKey: 'test-key',
+    fetchImpl: mockFetch,
+    wallClockMs: () => wallMs,
+    maxRequestsPerWindow: 2,
+    rateLimitWindowMs: 60_000,
+  });
+  assert.strictEqual(limitedRes.httpStatus, 429);
+  assert.strictEqual(fetchCalls, 2);
+
+  // Advance clock past window -> next request succeeds cleanly
+  wallMs += 61_000;
+  const recoveredRes = await handleChatRequest({
+    rawBody: { message: 'After cooldown', callSessionId: 'call-rate-1' },
+    apiKey: 'test-key',
+    fetchImpl: mockFetch,
+    wallClockMs: () => wallMs,
+    maxRequestsPerWindow: 2,
+    rateLimitWindowMs: 60_000,
+  });
+  assert.strictEqual(recoveredRes.httpStatus, 200);
+  assert.strictEqual(fetchCalls, 3);
+  resetRateLimitBuckets();
 });

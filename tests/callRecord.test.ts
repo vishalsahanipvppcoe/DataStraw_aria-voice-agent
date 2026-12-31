@@ -146,3 +146,75 @@ test('Failed start and dropped-error calls are recorded with FAILED status', () 
   assert.strictEqual(droppedError.resolution_status, 'FAILED');
   assert.strictEqual(droppedError.customer_sentiment, 'FRUSTRATED');
 });
+
+test('Pending unconfirmed cancellation stays UNRESOLVED and silence-ended Q&A keeps topic in summary', () => {
+  const unconfirmedCancel = buildStructuredCallRecord({
+    existingRecords: [],
+    source: {
+      callSessionId: 'sess-unconfirmed',
+      startedAtIso: '2026-12-30T15:00:00.000Z',
+      endedAtIso: '2026-12-30T15:00:45.000Z',
+      verifiedOrderId: 'ORD-103',
+      cancelledOrderId: null,
+      toolsUsed: ['get_order_details', 'cancel_order'],
+      handoff: null,
+      language: 'English',
+      voiceSettings: DEFAULT_VOICE_SETTINGS,
+      transcript: [
+        { id: 1, speaker: 'customer', text: 'Cancel ORD-103 digits 1177', timestamp: '15:00:10' },
+        { id: 2, speaker: 'aria', kind: 'reply', text: 'Say yes to confirm.', timestamp: '15:00:12' },
+      ],
+      serverEvents: [
+        {
+          timestamp: '2026-12-30T15:00:12.000Z',
+          ok: true,
+          verifiedOrderId: 'ORD-103',
+          cancelledOrderId: null,
+          pendingCancelOrderId: 'ORD-103',
+          toolsUsed: ['get_order_details', 'cancel_order'],
+          handoff: null,
+          detectedLanguage: 'English',
+          error: null,
+        },
+      ],
+    },
+  });
+  assert.strictEqual(unconfirmedCancel.resolution_status, 'UNRESOLVED');
+  assert.match(unconfirmedCancel.call_summary, /ended before confirming/i);
+
+  const silenceAfterQuestion = buildStructuredCallRecord({
+    existingRecords: [unconfirmedCancel],
+    source: {
+      callSessionId: 'sess-silence-qa',
+      startedAtIso: '2026-12-30T15:05:00.000Z',
+      endedAtIso: '2026-12-30T15:05:30.000Z',
+      verifiedOrderId: null,
+      cancelledOrderId: null,
+      toolsUsed: [],
+      handoff: null,
+      language: 'English',
+      voiceSettings: DEFAULT_VOICE_SETTINGS,
+      endedBySilence: true,
+      transcript: [
+        { id: 1, speaker: 'customer', text: 'What is the shipping charge?', timestamp: '15:05:05' },
+        { id: 2, speaker: 'aria', kind: 'reply', text: 'Free above 499.', timestamp: '15:05:07' },
+      ],
+      serverEvents: [
+        {
+          timestamp: '2026-12-30T15:05:07.000Z',
+          ok: true,
+          verifiedOrderId: null,
+          cancelledOrderId: null,
+          pendingCancelOrderId: null,
+          toolsUsed: [],
+          handoff: null,
+          detectedLanguage: 'English',
+          error: null,
+        },
+      ],
+    },
+  });
+  assert.strictEqual(silenceAfterQuestion.ended_by_silence, true);
+  assert.match(silenceAfterQuestion.call_summary, /shipping charge/i);
+  assert.match(silenceAfterQuestion.call_summary, /ended the call politely/i);
+});
