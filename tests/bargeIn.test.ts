@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  POST_TTS_ECHO_WINDOW_MS,
   interruption,
+  isPostTtsNoiseOrSingleEchoToken,
   isPostTtsTailEcho,
   isPureStopCommand,
   matchSpeakingInterruption,
@@ -484,4 +486,59 @@ test('Stop detection matches stopped & please stop, rejects top & stock, and res
   assert.strictEqual(postedMessages.length, 2);
   assert.strictEqual(postedMessages[1], '1177');
   controller.endSession();
+});
+
+test('CALL-0004 regression: Aria echo phrases blocked during & post TTS while genuine speech still passes', () => {
+  assert.strictEqual(POST_TTS_ECHO_WINDOW_MS, 4000);
+
+  const greeting = "Hello! I'm Aria from Aura Skincare support. How can I help you today?";
+  const specificReply = "Is there anything specific you'd like to check on today?";
+
+  // 1. Both CALL-0004 echo transcripts must NOT trigger barge-in or pass post-TTS echo guard
+  assert.strictEqual(interruption('How did I help you today', greeting), null);
+  assert.strictEqual(isPostTtsTailEcho('How did I help you today', greeting), true);
+
+  assert.strictEqual(interruption('This is something specific', specificReply), null);
+  assert.strictEqual(isPostTtsTailEcho('This is something specific', specificReply), true);
+
+  // Single-word echo/filler fragments should not reset silence timer inside guard window,
+  // while single-word customer intent tokens like "cancel" are still accepted.
+  assert.strictEqual(isPostTtsNoiseOrSingleEchoToken('today', greeting), true);
+  assert.strictEqual(isPostTtsNoiseOrSingleEchoToken('uh', greeting), true);
+  assert.strictEqual(isPostTtsNoiseOrSingleEchoToken('yes', greeting), false);
+  assert.strictEqual(isPostTtsNoiseOrSingleEchoToken('stop', greeting), false);
+  assert.strictEqual(isPostTtsNoiseOrSingleEchoToken('1177', greeting), false);
+  assert.strictEqual(isPostTtsNoiseOrSingleEchoToken('cancel', greeting), false);
+
+  // 2. Genuine customer speech within the 4000ms window and during Speaking must NEVER be dropped
+  for (const genuine of [
+    'Yes',
+    'No',
+    'Haan',
+    'हाँ',
+    'नहीं',
+    '1177',
+    'Order 103',
+    'Where is my order',
+    'Can you help me check my order',
+    'What is your shipping policy',
+    'Stop',
+    'Please stop',
+  ]) {
+    assert.strictEqual(
+      isPostTtsTailEcho(genuine, greeting),
+      false,
+      `Expected genuine post-TTS utterance "${genuine}" not to be treated as echo`,
+    );
+  }
+
+  assert.strictEqual(
+    interruption('How can I Wait what is the shipping charge', greeting),
+    'wait what is the shipping charge',
+  );
+  // "Can" is stripped cleanly because "How can I..." appeared in Aria's greeting
+  assert.strictEqual(
+    interruption('Can you please check my order now', greeting),
+    'please check my order now',
+  );
 });

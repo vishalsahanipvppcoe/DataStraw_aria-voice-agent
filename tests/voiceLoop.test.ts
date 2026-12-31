@@ -23,6 +23,7 @@ import {
   getHindiVoiceNotice,
   selectFemaleVoiceForText,
 } from '../src/speech/voiceSelector.ts';
+import { buildStructuredCallRecord } from '../src/records/callRecordBuilder.ts';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -1771,4 +1772,136 @@ test('Explicit customer goodbye waits for full spoken farewell before auto-endin
   const snap = controller.exportCallSnapshot();
   assert.strictEqual(snap.endedBySilence, false);
   assert.strictEqual(snap.transcript.some((m) => m.speaker === 'customer' && m.text === 'Thank you, bye!'), true);
+});
+
+test('CALL-0004 silent call blocks delayed speaker echo (>900ms), keeps silence timer clean, and preserves real speech', async () => {
+  let latestHandlers: Parameters<RecognitionSupervisorCallbacks['createRecognition']>[0] | null = null;
+  let fakeNow = 1_000;
+  let apiCalls = 0;
+  let autoEndCount = 0;
+  let holdSpeakingEnd: (() => void) | null = null;
+  const postedMessages: string[] = [];
+
+  const supervisor = new RecognitionSupervisor({
+    restartDelayMs: 5,
+    settleMs: 10,
+    maxWaitMs: 30,
+    nowMs: () => fakeNow,
+    createRecognition: (h) => {
+      latestHandlers = h;
+      return {
+        start: () => h.onStart(),
+        stop: () => h.onEnd(),
+        abort: () => undefined,
+      };
+    },
+    onListeningChange: () => undefined,
+    onFinalTranscript: (text, speechEndAt) => {
+      void controller.handleFinalTranscript(text, speechEndAt);
+    },
+    onInterimTranscript: () => undefined,
+    onMicStatus: () => undefined,
+  });
+
+  const controller = new VoiceConversationController({
+    supervisor,
+    resumeDelayMs: 5,
+    silenceCheckInMs: 120,
+    silenceHangupMs: 120,
+    nowMs: () => fakeNow,
+    getTtsDriverForText: () => ({
+      rate: 1.1,
+      warning: null,
+      driver: {
+        speakChunk: (text, h) => {
+          h.onStart();
+          if (text.includes('anything specific')) {
+            holdSpeakingEnd = h.onEnd;
+          } else {
+            h.onEnd();
+          }
+        },
+        cancel: () => undefined,
+      },
+    }),
+    fetchImpl: async (_input, init) => {
+      apiCalls += 1;
+      const body = JSON.parse(String(init?.body ?? '{}')) as { message: string };
+      postedMessages.push(body.message);
+      return Response.json({
+        ok: true,
+        reply: "Is there anything specific you'd like to check on today?",
+        model: 'gemini-3.1-flash-lite',
+        fallbackUsed: false,
+        serverLatencyMs: 20,
+      });
+    },
+    onStatusChange: () => undefined,
+    onMessagesChange: () => undefined,
+    onError: () => undefined,
+    onWarning: () => undefined,
+    onLatencyUpdate: () => undefined,
+    onAutoEndCall: () => {
+      autoEndCount += 1;
+      controller.endSession();
+    },
+  });
+
+  // Scenario A: completely silent caller with delayed speaker echo after greeting & stray 1-word artifact
+  controller.startSession();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Stray 1-word noise + delayed speaker echo 1,500ms after greeting ended (well past old 900ms window!)
+  fakeNow += 1_500;
+  latestHandlers!.onInterimTranscript('uh');
+  latestHandlers!.onFinalTranscript('uh');
+  fakeNow += 400;
+  latestHandlers!.onInterimTranscript('How did I help you today');
+  latestHandlers!.onFinalTranscript('How did I help you today');
+
+  // Wait for silence check-in + goodbye (240ms + headroom); fakeNow stays inside real wall clock
+  await new Promise((r) => setTimeout(r, 340));
+  assert.strictEqual(apiCalls, 0);
+  assert.strictEqual(autoEndCount, 1);
+
+  const silentSnap = controller.exportCallSnapshot();
+  assert.strictEqual(silentSnap.endedBySilence, true);
+  assert.strictEqual(
+    silentSnap.transcript.filter((m) => m.speaker === 'customer').length,
+    0,
+  );
+  const silentRecord = buildStructuredCallRecord({ existingRecords: [], source: silentSnap });
+  assert.strictEqual(silentRecord.customer_intent, 'GENERAL_INQUIRY');
+  assert.strictEqual(silentRecord.resolution_status, 'UNRESOLVED');
+  assert.strictEqual(silentRecord.ended_by_silence, true);
+  assert.match(silentRecord.call_summary, /Caller remained silent/i);
+
+  // Scenario B: genuine customer speech inside 4000ms window + genuine mid-TTS barge-in still work!
+  apiCalls = 0;
+  autoEndCount = 0;
+  fakeNow = 10_000;
+  controller.startSession();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Customer responds genuinely 1,500ms after greeting ends
+  fakeNow += 1_500;
+  latestHandlers!.onFinalTranscript('Can you check my order');
+  await new Promise((r) => setTimeout(r, 30));
+  assert.strictEqual(apiCalls, 1);
+  assert.strictEqual(postedMessages[0], 'Can you check my order');
+  assert.strictEqual(supervisor.isSpeakingForBargeIn(), true);
+
+  // While Aria is still speaking "...anything specific...", garbled echo must NOT interrupt,
+  // whereas a genuine customer interruption DOES cut her off and reach Gemini.
+  latestHandlers!.onInterimTranscript('This is something specific');
+  assert.strictEqual(supervisor.isSpeakingForBargeIn(), true);
+  assert.strictEqual(typeof holdSpeakingEnd, 'function');
+
+  latestHandlers!.onInterimTranscript('Wait what is the shipping charge');
+  assert.strictEqual(supervisor.isSpeakingForBargeIn(), false);
+  latestHandlers!.onFinalTranscript('Wait what is the shipping charge');
+  await new Promise((r) => setTimeout(r, 30));
+  assert.strictEqual(apiCalls, 2);
+  assert.strictEqual(postedMessages[1], 'wait what is the shipping charge');
+  controller.endSession();
 });

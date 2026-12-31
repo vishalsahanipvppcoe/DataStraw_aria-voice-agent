@@ -1,6 +1,7 @@
 import { decideAutoRestart, mapSpeechError, splitIntoSentences } from '../speech/speechUtils.ts';
 import {
   interruption,
+  isPostTtsNoiseOrSingleEchoToken,
   isPostTtsTailEcho,
   isPureStopCommand,
   matchSpeakingInterruption,
@@ -828,7 +829,8 @@ export class RecognitionSupervisor {
         } else if (
           trimmed &&
           this.now() <= this.postTtsEchoUntilMs &&
-          isPostTtsTailEcho(trimmed, this.postTtsEchoGuardText)
+          (isPostTtsTailEcho(trimmed, this.postTtsEchoGuardText) ||
+            isPostTtsNoiseOrSingleEchoToken(trimmed, this.postTtsEchoGuardText))
         ) {
           return;
         }
@@ -890,11 +892,21 @@ export class RecognitionSupervisor {
             }
             this.stopArtifactWindowUntilMs = 0;
           } else if (this.now() <= this.postTtsEchoUntilMs) {
-            if (isPostTtsTailEcho(trimmed, this.postTtsEchoGuardText)) {
+            if (
+              isPostTtsTailEcho(trimmed, this.postTtsEchoGuardText) ||
+              isPostTtsNoiseOrSingleEchoToken(trimmed, this.postTtsEchoGuardText)
+            ) {
               return;
             }
-            this.postTtsEchoUntilMs = 0;
-            this.postTtsEchoGuardText = '';
+            const acceptedTokens = tokenizeBargeInWords(finalSegment);
+            if (
+              acceptedTokens.length >= 2 ||
+              /\d/.test(finalSegment) ||
+              ['yes', 'no', 'haan', 'हाँ', 'नहीं'].includes(acceptedTokens[0] ?? '')
+            ) {
+              this.postTtsEchoUntilMs = 0;
+              this.postTtsEchoGuardText = '';
+            }
           }
         }
 

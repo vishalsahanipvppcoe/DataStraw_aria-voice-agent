@@ -6,7 +6,7 @@
  * as an intentional interruption while preserving all following customer words.
  */
 
-export const POST_TTS_ECHO_WINDOW_MS = 900;
+export const POST_TTS_ECHO_WINDOW_MS = 4000;
 export const POST_TTS_ECHO_OVERLAP_RATIO = 0.7;
 
 const STOP_WORDS = new Set([
@@ -67,6 +67,46 @@ const HESITATION_NOISE_WORDS = new Set([
   'mm',
   'er',
   'a',
+]);
+
+const CUSTOMER_INTENT_OR_QUESTION_WORDS = new Set([
+  'order',
+  'ord',
+  'cancel',
+  'return',
+  'refund',
+  'damage',
+  'damaged',
+  'broken',
+  'shipping',
+  'delivery',
+  'cod',
+  'human',
+  'agent',
+  'discount',
+  'offer',
+  'price',
+  'product',
+  'serum',
+  'sunscreen',
+  'cream',
+  'toner',
+  'wash',
+  'check',
+  'status',
+  'what',
+  'where',
+  'when',
+  'why',
+  'how',
+  'which',
+  'can',
+  'could',
+  'please',
+  'kya',
+  'kab',
+  'kahan',
+  'kaise',
 ]);
 
 export function tokenizeBargeInWords(text: string): string[] {
@@ -169,12 +209,21 @@ export function interruption(heard: string, reply: string): string | null {
     return residual.join(' ');
   }
 
-  // Noise & false-positive safeguard for non-cue speech: ignore filler noise and require >= 3 substantive words.
+  // Noise & false-positive safeguard for non-cue speech: ignore filler noise and require >= 3 substantive words,
+  // while rejecting near-echo transcripts caused when a misheard word breaks contiguous bigrams.
+  const ariaStemSet = new Set(ariaTokens.map(normalizeEchoStem));
   const substantive = residual.filter(
     (w) => !HESITATION_NOISE_WORDS.has(w) && w !== 'hello' && w !== 'aria',
   );
+  const novelSubstantive = substantive.filter((w) => !ariaStemSet.has(normalizeEchoStem(w)));
   const nonSpaceChars = substantive.join('').length;
-  if (substantive.length >= 3 && nonSpaceChars >= 10) {
+  const hasIntentWord = substantive.some((w) => CUSTOMER_INTENT_OR_QUESTION_WORDS.has(w));
+  if (
+    substantive.length >= 3 &&
+    nonSpaceChars >= 10 &&
+    !isPostTtsTailEcho(heard, reply) &&
+    (novelSubstantive.length >= 3 || (novelSubstantive.length >= 2 && hasIntentWord))
+  ) {
     return residual.join(' ');
   }
 
@@ -209,9 +258,43 @@ export function matchSpeakingInterruption(
 }
 
 /**
+ * True for a single hesitation or Aria-echo interim token during the post-TTS guard window
+ * (excluding "yes", "no", "haan", digits, and stop cues) so stray echo fragments do not
+ * prematurely reset the silence timer before the finalized phrase arrives.
+ */
+export function isPostTtsNoiseOrSingleEchoToken(
+  candidateTranscript: string,
+  lastAriaUtterance: string,
+): boolean {
+  const tokens = tokenizeBargeInWords(candidateTranscript);
+  if (tokens.length !== 1) {
+    return false;
+  }
+  const token = tokens[0];
+  if (
+    token === 'yes' ||
+    token === 'no' ||
+    token === 'haan' ||
+    token === 'हाँ' ||
+    token === 'नहीं' ||
+    /\d/.test(token) ||
+    isPureStopToken(token) ||
+    CUSTOMER_INTENT_OR_QUESTION_WORDS.has(token)
+  ) {
+    return false;
+  }
+  if (HESITATION_NOISE_WORDS.has(token)) {
+    return true;
+  }
+  const ariaStems = new Set(tokenizeBargeInWords(lastAriaUtterance).map(normalizeEchoStem));
+  return ariaStems.has(normalizeEchoStem(token));
+}
+
+/**
  * Short post-speech echo guard after Aria finishes speaking normally.
- * Drops multi-word trailing echo fragments (including inflected forms & tags like </S>)
- * while never dropping "yes", "no", or digits.
+ * Drops multi-word trailing echo fragments (including inflected forms, </S> tags,
+ * and 1–2 misheard words over laptop speakers) while never dropping "yes", "no",
+ * "haan", digits, stop cues, or genuine customer questions.
  */
 export function isPostTtsTailEcho(
   candidateTranscript: string,
@@ -221,7 +304,12 @@ export function isPostTtsTailEcho(
   if (tokens.length < 2) {
     return false;
   }
-  if (tokens.some((t) => t === 'yes' || t === 'no' || /\d/.test(t))) {
+  if (
+    isPureStopCommand(candidateTranscript) ||
+    tokens.some(
+      (t) => t === 'yes' || t === 'no' || t === 'haan' || t === 'हाँ' || t === 'नहीं' || /\d/.test(t),
+    )
+  ) {
     return false;
   }
 
@@ -233,12 +321,35 @@ export function isPostTtsTailEcho(
   const ariaStems = new Set(ariaTokens.map(normalizeEchoStem));
 
   let matchedCount = 0;
+  let longestMatchedLen = 0;
+  const novelTokens: string[] = [];
   for (const token of tokens) {
     if (ariaSet.has(token) || ariaStems.has(normalizeEchoStem(token))) {
       matchedCount += 1;
+      if (token.length > longestMatchedLen) {
+        longestMatchedLen = token.length;
+      }
+    } else {
+      novelTokens.push(token);
     }
   }
-  const novelCount = tokens.length - matchedCount;
+  const novelCount = novelTokens.length;
   const matchedRatio = matchedCount / tokens.length;
-  return matchedRatio >= POST_TTS_ECHO_OVERLAP_RATIO && novelCount <= 1;
+  if (matchedRatio >= POST_TTS_ECHO_OVERLAP_RATIO && novelCount <= 1) {
+    return true;
+  }
+
+  // Catch slightly garbled speaker echo (up to 2 misheard non-domain words) containing
+  // a distinctive Aria word (len >= 6) with zero customer question/intent terms in novel tokens.
+  const hasCustomerIntentInNovel = novelTokens.some((t) =>
+    CUSTOMER_INTENT_OR_QUESTION_WORDS.has(t),
+  );
+  return (
+    tokens.length >= 4 &&
+    matchedCount >= 2 &&
+    longestMatchedLen >= 6 &&
+    matchedRatio >= 0.5 &&
+    novelCount <= 2 &&
+    !hasCustomerIntentInNovel
+  );
 }
