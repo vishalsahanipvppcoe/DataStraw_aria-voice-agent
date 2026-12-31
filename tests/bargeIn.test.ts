@@ -557,3 +557,40 @@ test('Cross-script phonetic echo guard drops Devanagari echo of Roman Hinglish T
   assert.strictEqual(isPostTtsTailEcho('हाँ कर दो', hinglishAria), false);
   assert.strictEqual(isPostTtsTailEcho('नहीं', hinglishAria), false);
 });
+
+test('Live-observed speaker echo regressions (phone number, 6:00 p.m., 3-word mishear) are blocked while customer digits and questions pass', () => {
+  // 1. Devanagari "फोन नंबर" against Hinglish "phone number"
+  const hinglishPrompt = 'Please apni order ID aur phone number ke last 4 digits bataiye.';
+  assert.strictEqual(isPostTtsTailEcho('फोन नंबर', hinglishPrompt), true);
+  assert.strictEqual(interruption('फोन नंबर', hinglishPrompt), null);
+
+  // 2. Digit-bearing long echo ("6:00 p.m.") against Aria's "6 PM"
+  const aria6Pm =
+    "That's right, your order is expected to be delivered by 6 PM today. Is there anything else I can help you with?";
+  const heard6Pm =
+    "That's right your order is expected to be delivered by 6:00 p.m. Today is there anything else I can help you with";
+  assert.strictEqual(isPostTtsTailEcho(heard6Pm, aria6Pm), true);
+  assert.strictEqual(interruption(heard6Pm, aria6Pm), null);
+
+  // 3. Long 19-word echo with 3 misheard non-domain words ("might", "change", "can")
+  const ariaDigitsAsk =
+    "I'd be happy to check that for you. Could you please provide the last four digits of your phone number?";
+  const heardMisheardEcho =
+    'Might be happy to change that for you can you please provide the last four digits of your phone number';
+  assert.strictEqual(isPostTtsTailEcho(heardMisheardEcho, ariaDigitsAsk), true);
+  assert.strictEqual(interruption(heardMisheardEcho, ariaDigitsAsk), null);
+
+  // Genuine short & digit customer replies MUST still pass cleanly
+  for (const valid of [
+    '1177',
+    'Order 103',
+    'ORD 101',
+    'My order is 103 and digits are 1177',
+    'Where is my order 103',
+  ]) {
+    assert.strictEqual(isPostTtsTailEcho(valid, aria6Pm), false, `Expected "${valid}" to pass`);
+  }
+  assert.ok(
+    interruption('Wait what is the shipping charge for order 103', aria6Pm) !== null,
+  );
+});

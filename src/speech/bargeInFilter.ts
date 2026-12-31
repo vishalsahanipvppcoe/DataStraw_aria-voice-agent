@@ -69,7 +69,7 @@ const HESITATION_NOISE_WORDS = new Set([
   'a',
 ]);
 
-const CUSTOMER_INTENT_OR_QUESTION_WORDS = new Set([
+const CUSTOMER_DOMAIN_INTENT_WORDS = new Set([
   'order',
   'ord',
   'cancel',
@@ -80,6 +80,8 @@ const CUSTOMER_INTENT_OR_QUESTION_WORDS = new Set([
   'broken',
   'shipping',
   'delivery',
+  'tracking',
+  'track',
   'cod',
   'human',
   'agent',
@@ -94,6 +96,10 @@ const CUSTOMER_INTENT_OR_QUESTION_WORDS = new Set([
   'wash',
   'check',
   'status',
+]);
+
+const CUSTOMER_INTENT_OR_QUESTION_WORDS = new Set([
+  ...CUSTOMER_DOMAIN_INTENT_WORDS,
   'what',
   'where',
   'when',
@@ -153,9 +159,12 @@ const DEVANAGARI_VOWEL_MARKS = 'ाॉिीुूेैोौृ';
 const DEVANAGARI_HALANT = '्';
 
 function transliterateWordForEcho(word: string): string {
-  const chars = [...word.replace(/[\u093C\u0902\u0901]/g, '')];
+  const chars = [...word.replace(/\u093C/g, '')];
   return chars
     .map((ch, idx) => {
+      if (ch === '\u0902' || ch === '\u0901') {
+        return 'n';
+      }
       const consonant = DEVANAGARI_CONSONANT_ASCII[ch];
       if (consonant) {
         const next = chars[idx + 1];
@@ -172,16 +181,53 @@ function transliterateWordForEcho(word: string): string {
     .join('');
 }
 
+function boundedEditDistanceOne(a: string, b: string): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (Math.abs(a.length - b.length) > 1) {
+    return false;
+  }
+  let i = 0;
+  let j = 0;
+  let edits = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) {
+      i += 1;
+      j += 1;
+    } else {
+      edits += 1;
+      if (edits > 1) {
+        return false;
+      }
+      if (a.length > b.length) {
+        i += 1;
+      } else if (b.length > a.length) {
+        j += 1;
+      } else {
+        i += 1;
+        j += 1;
+      }
+    }
+  }
+  if (i < a.length || j < b.length) {
+    edits += 1;
+  }
+  return edits <= 1;
+}
+
 /**
  * Coarse phonetic key strictly used for cross-script (Devanagari <-> Latin) echo comparisons.
  * Never applied to short tokens, digits, yes/no/haan, or stop words.
  */
 function toCrossScriptPhoneticKey(word: string): string {
-  const base = DEVANAGARI_CHAR_RE.test(word) ? transliterateWordForEcho(word) : word;
+  const isDevanagari = DEVANAGARI_CHAR_RE.test(word);
+  const rawBase = isDevanagari ? transliterateWordForEcho(word) : word.toLowerCase();
+  const base = !isDevanagari && rawBase.length >= 4 ? rawBase.replace(/e$/u, '') : rawBase;
   return base
-    .toLowerCase()
     .replace(/(?:ph|f)/g, 'p')
     .replace(/(?:sh|ch|ck)/g, (m) => (m === 'ck' ? 'k' : 'c'))
+    .replace(/([mn])(?=[bp])/g, 'n')
     .replace(/([bcdfgjklmnpqrstvwxyz])h/g, '$1')
     .replace(/oo|ou|au|ow|o/g, 'u')
     .replace(/ee|ea|ie|ei|ai|ey|e|i/g, 'a')
@@ -219,7 +265,20 @@ function crossScriptEchoMatch(
     return false;
   }
   const key = toCrossScriptPhoneticKey(heardToken);
-  return key.length >= 3 && ariaPhonetics.has(key);
+  if (key.length < 3) {
+    return false;
+  }
+  if (ariaPhonetics.has(key)) {
+    return true;
+  }
+  if (key.length >= 5) {
+    for (const candidateKey of ariaPhonetics) {
+      if (candidateKey.length >= 5 && boundedEditDistanceOne(key, candidateKey)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 function buildAriaPhoneticSet(ariaTokens: readonly string[]): Set<string> {
@@ -436,11 +495,11 @@ export function isPostTtsTailEcho(
   if (tokens.length < 2) {
     return false;
   }
+  const hasDigits = tokens.some((t) => /\d/.test(t));
   if (
     isPureStopCommand(candidateTranscript) ||
-    tokens.some(
-      (t) => t === 'yes' || t === 'no' || t === 'haan' || t === 'हाँ' || t === 'नहीं' || /\d/.test(t),
-    )
+    tokens.some((t) => t === 'yes' || t === 'no' || t === 'haan' || t === 'हाँ' || t === 'नहीं') ||
+    (hasDigits && tokens.length <= 5)
   ) {
     return false;
   }
@@ -468,7 +527,27 @@ export function isPostTtsTailEcho(
   }
   const novelCount = novelTokens.length;
   const matchedRatio = matchedCount / tokens.length;
+  const hasDomainIntentInNovel = novelTokens.some(
+    (t) => isStopToken(t) || CUSTOMER_DOMAIN_INTENT_WORDS.has(t),
+  );
+
+  // Even if Aria's spoken numbers (e.g. "6 PM" -> "6:00 p.m.") introduce digits,
+  // long sentences whose words heavily match Aria with zero new domain intent are speaker echo.
+  if (hasDigits) {
+    return tokens.length >= 8 && matchedRatio >= 0.65 && !hasDomainIntentInNovel;
+  }
+
   if (matchedRatio >= POST_TTS_ECHO_OVERLAP_RATIO && novelCount <= 1) {
+    return true;
+  }
+
+  // Catch long speaker echoes with up to ~25% (or <= 3) misheard words across Aria's phrasing.
+  if (
+    tokens.length >= 10 &&
+    matchedRatio >= 0.72 &&
+    novelCount <= Math.max(3, Math.floor(tokens.length * 0.25)) &&
+    !hasDomainIntentInNovel
+  ) {
     return true;
   }
 

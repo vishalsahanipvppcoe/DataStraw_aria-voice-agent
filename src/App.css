@@ -833,6 +833,8 @@ select {
   background: #ffffff;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 0.76rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   max-height: 260px;
   overflow: auto;
 }

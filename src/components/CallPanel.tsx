@@ -350,9 +350,7 @@ export function CallPanel({
       },
       onSessionMetaChange: (meta) => {
         setSessionMeta(meta);
-        if (meta.handoff) {
-          setHandoffCard(meta.handoff);
-        }
+        setHandoffCard(meta.handoff);
       },
       getLocallyCancelledOrderIds: () =>
         loadDemoOrders().orders.filter((o) => o.status === 'Cancelled').map((o) => o.orderId),

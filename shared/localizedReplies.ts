@@ -321,6 +321,30 @@ export function getNoActiveDiscountText(language: SupportedReplyLanguage): strin
   }
 }
 
+export function getDamageVerificationPromptText(
+  language: SupportedReplyLanguage,
+  rememberedOrderId: string | null,
+): string {
+  if (rememberedOrderId) {
+    switch (language) {
+      case 'Hindi':
+        return `यह सुनकर खेद है। ${rememberedOrderId} की डिलीवरी जांचने के लिए कृपया अपने फ़ोन नंबर के आखिरी 4 अंक बताएं।`;
+      case 'Hinglish':
+        return `Yeh sunkar bura laga. ${rememberedOrderId} ki delivery check karne ke liye please apne phone number ke last 4 digits bataiye.`;
+      default:
+        return `I'm sorry your order arrived damaged. To check ${rememberedOrderId} against our 48-hour replacement window, could you please share the last 4 digits of your phone number?`;
+    }
+  }
+  switch (language) {
+    case 'Hindi':
+      return 'यह सुनकर खेद है। आगे मदद करने और 48 घंटे की डिलीवरी जांचने के लिए कृपया अपनी ऑर्डर आईडी और फ़ोन के आखिरी 4 अंक बताएं।';
+    case 'Hinglish':
+      return 'Yeh sunkar bura laga. Aage madad karne aur 48-hour delivery window check karne ke liye please apni order ID aur phone ke last 4 digits bataiye.';
+    default:
+      return "I'm sorry to hear your item arrived damaged. Before I connect you, could you please share your order ID and the last 4 digits of your phone number so I can check delivery timing?";
+  }
+}
+
 export function getServerChatErrorText(
   kind: 'AUTH' | 'RATE_LIMIT' | 'UNAVAILABLE',
   language: SupportedReplyLanguage,

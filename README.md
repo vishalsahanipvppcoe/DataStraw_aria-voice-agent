@@ -16,7 +16,7 @@ Aria is a browser-based customer support voice agent for **Aura Skincare**. One 
   - **Language** (`Auto-detect`, `English`, `Hindi`, `Hinglish` — `Applies from next call` for initial mic locale) plus a mid-call **Mic (`EN / Hinglish (en-IN)` ↔ `Hindi (hi-IN)`)** toggle.
   - **Custom instructions** (up to 300 characters; always lower priority than Aura Skincare policies).
   - Persists automatically in `localStorage` with **Reset to defaults**.
-- **Brand Rules & Tool Calling (`get_order_details`, `cancel_order`, `transfer_to_human`):** Enforces shipping, COD, return, damage, cancellation, discount, medical, and off-topic rules in shared TypeScript, with English and Hindi spoken-number parsing.
+- **Brand Rules & Tool Calling (`get_order_details`, `cancel_order`, `transfer_to_human`):** Enforces shipping, COD, return, damage (asking once for verification before damaged-item escalation), cancellation, discount, medical, and off-topic rules in shared TypeScript, with English and Hindi spoken-number parsing.
 - **Call Records & History (`Call History`):** Stores up to 50 structured JSON records and timestamped transcripts in `localStorage` across page reloads (`Ctrl + R`), deriving verified order IDs, cancellations, tools used, and handoffs from server events.
 - **Manager Dashboard (`Manager Dashboard` — Section 4 Option A):** Summarizes `Voice Calls Handled`, `Share Resolved`, `Top Call Reasons`, separated `Failed starts` and `Typed chats`, and clickable `Calls Needing Follow-Up` items that open the exact call in `Call History`.
 - **Testing Helpers:** `Demo Orders (6)` card with sample phone digits and `Reset demo data`, plus a standalone `Speech Diagnostics` tab.
@@ -68,7 +68,7 @@ All policies live in `shared/orders.ts`, `shared/orderTools.ts`, and `api/_lib/c
   - **Shipping:** Free at `₹499` and above; `₹50` below `₹499` (`3–5 business days`).
   - **Cash on Delivery:** Available up to `₹2,500` (cash or UPI at delivery).
   - **Returns:** Within `7 days` of delivery for unopened, unused items in original packaging (`ORD-104` eligible if unopened; `ORD-102` delivered `14 days ago` refused).
-  - **Damaged items:** Report within `48 hours` with photos for replacement (`ORD-106` delivered yesterday → human handoff; `ORD-104` delivered `3 days ago` → past 48-hour window, explain rule without promising replacement, offer `transfer_to_human`).
+  - **Damaged items:** Ask once for order ID + last 4 phone digits to check delivery timing. Within `48 hours` with photos (`ORD-106`) → `transfer_to_human`; past `48 hours` (`ORD-104` delivered `3 days ago`) → explain 48-hour rule without promising replacement, and offer `transfer_to_human`.
   - **Discounts, medical & off-topic:** Default response states there is no active offer unless the manager added one in Custom instructions; no medical advice (suggest a doctor); off-topic prompts steer back to Aura Skincare.
 - **6 mock orders (`shared/orders.ts`):** `ORD-101` (`Out for Delivery`), `ORD-102` (`Delivered` 14d ago), `ORD-103` (`Processing`), `ORD-104` (`Delivered` 3d ago), `ORD-105` (`Shipped`), and `ORD-106` (`Delivered` yesterday), with dates calculated dynamically relative to `Date.now()`.
 
@@ -107,20 +107,19 @@ Use `npx vercel dev` (not plain `npm run dev`) so `/api/status`, `/api/chat`, an
 ### Testing, Linting & Build
 On Windows PowerShell (or run `npm` directly on macOS/Linux):
 ```powershell
-npm.cmd test   # 122/122 unit tests passing (node --test)
+npm.cmd test   # 124/124 unit tests passing (node --test)
 npm.cmd run lint   # Oxlint: 0 warnings, 0 errors across 45 files
 npm.cmd run build  # tsc -b && vite build
 ```
-Deployment uses `vercel.json` (`buildCommand: "npm run build"`, `outputDirectory: "dist"`) with `GEMINI_API_KEY` set in Vercel Project Settings. Production endpoints `/api/status` and `/api/orders-health` and the latest bundle (`index-IRjg4xvw.js`) have been verified on `https://data-straw-aria-voice-agent.vercel.app/`.
+Deployment uses `vercel.json` (`buildCommand: "npm run build"`, `outputDirectory: "dist"`) with `GEMINI_API_KEY` set in Vercel Project Settings. Production endpoints `/api/status` and `/api/orders-health` and the latest bundle (`index-9j55Qe_Y.js`) are verified on `https://data-straw-aria-voice-agent.vercel.app/`.
 
 ---
 
 ## Honest Limitations & Known Issues
 
-1. **Response latency is above 2 seconds (`OPEN`):** Live voice replies generally take more than the `< 1.5–2 s` target (up to `~7.6 s` in earlier tests) due to the intentional `500 ms` pause buffer, serverless round-trip, Gemini inference, and Chrome TTS startup.
-2. **Chrome STT opening-word and digit accuracy (`OPEN`):** Chrome `SpeechRecognition` intermittently clips opening words or mishears digits (`"499"` → `"99"`, `"one zero one"` → `"one zero"`). I kept browser mic capture untouched per scope and documented this honestly.
-3. **Google remote voice speed & Hindi voice limits:** On Windows Chrome, only `Google हिन्दी` is available as an approved Hindi female voice, and remote `Google` TTS voices (`Google हिन्दी`, `Google US English`, `Google UK English Female`) show much subtler speed changes between `0.7x` and `1.3x` than local voices like `Microsoft Heera`. Speed changes apply cleanly from the next reply rather than mid-utterance.
-4. **Initial Hindi recognition in `Auto-detect`:** Because `Auto-detect` starts in `en-IN` before switching on detected Hindi/Hinglish replies, speaking Devanagari Hindi immediately works more reliably if `Hindi`/`Hinglish` is selected or the mid-call **Mic** toggle is flipped.
-5. **Barge-in & speaker echo (`PARTIAL` — audio stop `UNVERIFIED`):** Live tests confirmed multi-word interruptions and Hinglish stop phrases are transcribed and answered, **but immediate audio cutoff while TTS is speaking was not conclusively verified by listening check (`UNVERIFIED`)**. A single `"Stop"` over speakers can be missed, and speaker echo containing `>= 3` misheard tokens or Aria-spoken digits can slip past the `4,000 ms` (`POST_TTS_ECHO_WINDOW_MS`) echo filter.
+1. **Response latency is above 2 seconds (`OPEN`):** Live voice replies generally take more than the `< 1.5–2 s` target (up to `~7.6 s` in earlier tests) due to the `500 ms` pause buffer, serverless round-trip, Gemini inference, and Chrome TTS startup.
+2. **Chrome STT opening-word and digit accuracy (`OPEN`):** Chrome `SpeechRecognition` intermittently clips opening words or mishears digits (`"499"` → `"99"`, `"one zero one"` → `"one zero"`).
+3. **Google remote voice speed & Hindi voice limits:** On Windows Chrome, only `Google हिन्दी` is available as an approved Hindi female voice, and remote `Google` voices show subtler speed changes between `0.7x` and `1.3x` than local voices like `Microsoft Heera`. Speed changes apply cleanly from the next reply.
+4. **Initial Hindi recognition in `Auto-detect`:** Because `Auto-detect` starts in `en-IN` before switching on detected Hindi/Hinglish replies, speaking Devanagari Hindi immediately works more reliably when `Hindi` or `Hinglish` is selected or the mid-call **Mic** toggle is flipped.
+5. **Barge-in & speaker echo (`PARTIAL` — audio stop `UNVERIFIED`):** Live tests confirmed multi-word interruptions and Hinglish stop phrases are transcribed and answered, **but immediate audio cutoff while TTS is speaking was not conclusively verified by listening check (`UNVERIFIED`)**. A single `"Stop"` over laptop speakers can still be missed (`bargeInFilter.ts` filters Devanagari/English echo, Aria digits, and high-overlap echoes, though headphones remain more reliable on loud speakers).
 6. **Single-browser storage & Gemini quota:** Settings, demo orders, and up to 50 call records live only in one browser's `localStorage`, and free-tier Gemini limits (`15 RPM / 500 RPD`) cap concurrent traffic.
-7. **Observed minor UI/flow quirks:** In an initial `ORD-106` test, Aria began a human handoff before completing phone verification (a later `ORD-104` test verified first); the in-call handoff card can occasionally show stale metadata even when the saved call record is right; and long `call_summary` text in the `Structured Record JSON` card can clip horizontally at the right edge.

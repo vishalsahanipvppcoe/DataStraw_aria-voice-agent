@@ -17,6 +17,7 @@ import {
 import { extractCustomerOrderIds } from '../../shared/spokenNumbers.ts';
 import {
   getCancelDeclinedText,
+  getDamageVerificationPromptText,
   getGuardFallbackText,
   getNoActiveDiscountText,
   getServerChatErrorText,
@@ -309,7 +310,7 @@ ${getReplyLengthInstruction(voiceSettings.replyLength)}
 AURA SKINCARE OFFICIAL POLICIES (Section 5 — FOLLOW STRICTLY):
 1. Shipping: Free on orders of ₹499 and above. Below ₹499, shipping is ₹50. Delivery takes 3–5 business days.
 2. Returns: Accepted ONLY within 7 days of delivery AND ONLY for unopened, unused items in original packaging. Always ask whether the product is unopened and unused; NEVER say a return has been created or approved; politely refuse opened items or orders delivered over 7 days ago; offer a human agent for eligible returns.
-3. Damaged or defective items: Must be reported within 48 hours of delivery with photos for a replacement (offer/call transfer_to_human with DAMAGED_PRODUCT). Past 48 hours: state the 48-hour rule clearly, NEVER promise a replacement, and offer transfer_to_human.
+3. Damaged or defective items: Ask ONCE for order ID and last 4 phone digits (unless already verified or customer refuses/explicitly asks for a human) to check delivery timing. Within 48 hours of delivery (e.g. yesterday): report requires photos for a replacement, call transfer_to_human with DAMAGED_PRODUCT. Past 48 hours: state the 48-hour rule clearly, NEVER promise a replacement, and offer transfer_to_human.
 4. Cancellation: Allowed ONLY while Status is Processing (call cancel_order). Once Shipped or Out for Delivery, it cannot be cancelled, but the customer may refuse the package at the door.
 5. Cash on Delivery (COD): Available on orders up to ₹2,500 (cash or UPI at the door). Orders above ₹2,500 are not COD-eligible.
 6. Discounts: ${
@@ -325,7 +326,7 @@ GUARDRAILS & TOOLS:
 - NEVER invent, guess, or assume any order ID, phone digits, order status, tracking number, or delivery date.
 - Before sharing any order details, wait until BOTH order ID and last 4 phone digits are verified via get_order_details. If an unverified candidate order ID is already noted above, ask ONLY for the phone digits.
 - Call cancel_order whenever a verified customer asks to cancel an order. Never say an order is "cancelled" unless cancel_order succeeded or Status above is already Cancelled.
-- Call transfer_to_human immediately (with or without verification) when a customer asks for a human, reports damage within 48h (or wants escalation past 48h), needs return follow-up, or asks something outside policy.${getCustomInstructionsBlock(voiceSettings.customInstructions)}${verifiedContext}`;
+- Call transfer_to_human immediately when a customer asks for a human, or asks something outside policy; for damaged items, verify the order first when possible (or escalate on DAMAGED_PRODUCT / DAMAGED_PAST_48H once verified or if caller declines verification).${getCustomInstructionsBlock(voiceSettings.customInstructions)}${verifiedContext}`;
 }
 
 export function validateChatRequest(
@@ -994,6 +995,28 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
     };
   };
 
+  const shouldAskBeforeDamageHandoff = (normalizedReason: string): boolean => {
+    if (sessionState.verifiedOrderId !== null) {
+      return false;
+    }
+    if (normalizedReason !== 'DAMAGED_PRODUCT' && normalizedReason !== 'DAMAGED_PAST_48H') {
+      return false;
+    }
+    if (
+      /\b(?:human|person|agent|skip|don't have|do not have|nahi pata|no order)\b|ह्यूमन|एजेंट|इंसान|याद नहीं/iu.test(
+        validation.value.message,
+      )
+    ) {
+      return false;
+    }
+    const alreadyAskedOrderDetails = validation.value.history.some(
+      (turn) =>
+        turn.role === 'model' &&
+        /(?:order id|last 4|four digits|ऑर्डर आईडी|4 अंक|आखिरी 4)/iu.test(turn.text),
+    );
+    return !alreadyAskedOrderDetails;
+  };
+
   const handleTransferToHumanStep = (params: {
     rawReasonCode: string;
     priorTools: string[];
@@ -1002,6 +1025,17 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
     fallbackUsed: boolean;
     toolStartMs: number;
   }): HandleChatResult => {
+    const normalizedReason = params.rawReasonCode.trim().toUpperCase();
+    if (shouldAskBeforeDamageHandoff(normalizedReason)) {
+      return buildSuccessResult({
+        reply: getDamageVerificationPromptText(targetLanguage, sessionState.rememberedOrderId),
+        model: params.model,
+        fallbackUsed: params.fallbackUsed,
+        modelCalls: params.modelCalls,
+        toolLatencyMs: 0,
+        toolsUsed: params.priorTools,
+      });
+    }
     sessionState.pendingCancelOrderId = null;
     const toolsUsed = [...new Set([...params.priorTools, 'transfer_to_human'])];
     const handoffRes = executeTransferToHuman({

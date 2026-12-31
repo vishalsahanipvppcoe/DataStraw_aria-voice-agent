@@ -1200,3 +1200,70 @@ test('Discount policy safeguards prevent wrong OUT_OF_POLICY handoff and invente
   assert.ok(!promptWithOffer.includes('NO active promotional offer'));
   assert.match(promptWithOffer, /10% off orders above ₹999/);
 });
+
+test('Damaged-item reports ask once for verification before escalating, while still allowing unverified escalation if caller cannot verify', async () => {
+  // Turn 1: Unverified caller mentions ORD-106 arrived damaged; Gemini tries DAMAGED_PRODUCT transfer immediately ->
+  // server intercepts and asks once for last 4 digits instead of creating a premature unverified handoff.
+  const turn1 = await handleChatRequest({
+    rawBody: {
+      message: 'Mera ORD-106 damaged aaya hai',
+      history: [],
+      callSessionId: 'call-dmg-verify',
+    },
+    apiKey: 'test-key',
+    fetchImpl: async () =>
+      Response.json({
+        candidates: [
+          {
+            content: {
+              role: 'model',
+              parts: [{ functionCall: { name: 'transfer_to_human', args: { reason_code: 'DAMAGED_PRODUCT' } } }],
+            },
+          },
+        ],
+      }),
+  });
+  assert.strictEqual(turn1.httpStatus, 200);
+  assert.ok(turn1.body.ok);
+  if (turn1.body.ok) {
+    assert.deepStrictEqual(turn1.body.toolsUsed, []);
+    assert.strictEqual(turn1.body.handoff, null);
+    assert.match(turn1.body.reply, /ORD-106/);
+    assert.match(turn1.body.reply, /last 4 digits/i);
+  }
+
+  // Turn 2: After Aria already asked once for last 4 digits, if caller cannot verify, allow unverified handoff cleanly
+  const turn2 = await handleChatRequest({
+    rawBody: {
+      message: 'It is broken',
+      history: [
+        { role: 'user', text: 'Mera ORD-106 damaged aaya hai' },
+        {
+          role: 'model',
+          text: turn1.body.ok ? turn1.body.reply : 'Please share your order ID and last 4 digits.',
+        },
+      ],
+      callSessionId: 'call-dmg-verify',
+      sessionToken: turn1.body.ok ? turn1.body.sessionToken : null,
+    },
+    apiKey: 'test-key',
+    fetchImpl: async () =>
+      Response.json({
+        candidates: [
+          {
+            content: {
+              role: 'model',
+              parts: [{ functionCall: { name: 'transfer_to_human', args: { reason_code: 'DAMAGED_PRODUCT' } } }],
+            },
+          },
+        ],
+      }),
+  });
+  assert.strictEqual(turn2.httpStatus, 200);
+  assert.ok(turn2.body.ok);
+  if (turn2.body.ok) {
+    assert.deepStrictEqual(turn2.body.toolsUsed, ['transfer_to_human']);
+    assert.strictEqual(turn2.body.handoff?.verified, false);
+    assert.strictEqual(turn2.body.handoff?.reasonCode, 'DAMAGED_PRODUCT');
+  }
+});
