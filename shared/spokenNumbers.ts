@@ -240,18 +240,38 @@ export function extractCustomerOrderIds(customerMessages: readonly string[]): st
       found.add(`ORD-${match[1]}`);
     }
 
-    const { digitStream, usedSpokenWords } = tokenizeSpokenDigits(normalized);
     const hasOrderCue = /\b(?:order|ord)\b|ऑर्डर|आर्डर/i.test(normalized);
     if (hasOrderCue) {
-      const runs = digitStream.match(/\d{3,}/g) ?? [];
+      const strippedPrices = normalized
+        .replace(/(?:₹|rs\.?|inr)\s*\d+/gi, ' ')
+        .replace(/\b\d+\s*(?:rupees?|rs\.?|inr|%|percent|days?|hours?)\b/gi, ' ');
+      const { digitStream: orderDigitStream } = tokenizeSpokenDigits(strippedPrices);
+      // Match strictly 3-digit order numbers (\b\d{3}\b) so 4+ digit phone suffixes are never sliced into ORD-XXX.
+      const runs = orderDigitStream.match(/\b\d{3}\b/g) ?? [];
+      const hasPolicyAmountContext =
+        /\b(?:shipping|delivery|free|discount|offer|cod|above|over|below|under)\b/i.test(
+          normalized,
+        );
       for (const run of runs) {
-        found.add(`ORD-${run.slice(0, 3)}`);
+        if (
+          hasPolicyAmountContext &&
+          new RegExp(`(?:above|over|below|under|of|worth|is)\\s*₹?\\s*${run}\\b`, 'i').test(
+            normalized,
+          ) &&
+          !new RegExp(`(?:order|ord|ऑर्डर|आर्डर)\\s*(?:id|no|number|#)?\\s*${run}\\b`, 'i').test(
+            normalized,
+          )
+        ) {
+          continue;
+        }
+        found.add(`ORD-${run}`);
       }
       continue;
     }
 
     // Also allow bare 3-digit codes (e.g. "103" or "one zero three") without stealing shipping/COD amounts or 4-digit phones
     const trimmed = normalized.trim();
+    const { digitStream, usedSpokenWords } = tokenizeSpokenDigits(normalized);
     const isExactBareDigits = /^\d{3}$/.test(trimmed);
     const isPureSpoken3Digits =
       usedSpokenWords &&

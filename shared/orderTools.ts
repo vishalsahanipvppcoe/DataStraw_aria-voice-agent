@@ -432,7 +432,11 @@ export function containsUnauthorizedCancelledClaim(
   if (opts.toolSucceeded || opts.verifiedOrderStatus === 'Cancelled') {
     return false;
   }
-  const hasEnglishClaim = /\bcancell?ed\b/i.test(reply);
+  const withoutPolicyOrNegation = reply.replace(
+    /\b(?:can|could|may|might|cannot|can't|won't|unable\s+to|has\s+not\s+been|have\s+not\s+been|was\s+not|is\s+not|not|never|hasn't\s+been|haven't\s+been|wasn't|isn't)\s+(?:only\s+|still\s+|ever\s+|yet\s+)?(?:be\s+)?cancell?ed\b/gi,
+    ' ',
+  );
+  const hasEnglishClaim = /\bcancell?ed\b/i.test(withoutPolicyOrNegation);
   const hasHinglishClaim =
     /\b(?:cancel|kancel)\s+(?:kar\s+diya|kar\s+di|ho\s+gaya|ho\s+chuka|ho\s+chuki|kiya\s+gaya)(?:\s+hai)?\b|\border\s+cancel\s+(?:hai|ho\s+gaya)\b/i.test(
       reply,

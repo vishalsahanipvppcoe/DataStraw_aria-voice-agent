@@ -2331,3 +2331,98 @@ test('Partial isFinal defers while trailing interim is active and merges overlap
 
   supervisor.stopAll();
 });
+
+test('Auto-detect switchRecognitionLanguage keeps post-TTS echo guard, post-barge-in echo is dropped, and typed session closes cleanly at max turns', async () => {
+  let latestHandlers: {
+    onStart: () => void;
+    onError: (code: string) => void;
+    onEnd: () => void;
+    onInterimTranscript: (t: string, alts?: string[]) => void;
+    onFinalTranscript: (t: string, alts?: string[]) => void;
+  } | null = null;
+  let now = 5_000;
+  const flushed: string[] = [];
+
+  const supervisor = new RecognitionSupervisor({
+    createRecognition: (h) => {
+      latestHandlers = h;
+      return {
+        start: () => h.onStart(),
+        stop: () => h.onEnd(),
+        abort: () => h.onEnd(),
+      };
+    },
+    onListeningChange: () => {},
+    onInterimTranscript: () => {},
+    onFinalTranscript: (text) => flushed.push(text),
+    onMicStatus: () => {},
+    settleMs: 10,
+    nowMs: () => now,
+  });
+
+  // 1. switchRecognitionLanguage right after TTS preserves 4s post-TTS echo filter
+  supervisor.startCallListening({ startPaused: false });
+  supervisor.beginSpeaking('Aura Skincare mein shipping free hai orders above 499 par.');
+  supervisor.finishSpeakingNormally('Aura Skincare mein shipping free hai orders above 499 par.');
+  supervisor.switchRecognitionLanguage();
+  now += 200;
+  latestHandlers!.onFinalTranscript('Aura Skincare mein shipping free hai');
+  await new Promise((r) => setTimeout(r, 25));
+  assert.deepStrictEqual(flushed, []);
+
+  // 2. Trailing pure echo in onFinalTranscript after interim barge-in is dropped
+  now += 5_000;
+  supervisor.beginSpeaking('Your Vitamin C Serum is currently out for delivery with BlueDart.');
+  latestHandlers!.onInterimTranscript('top', ['stop']);
+  latestHandlers!.onFinalTranscript('currently out for delivery with BlueDart');
+  await new Promise((r) => setTimeout(r, 25));
+  assert.deepStrictEqual(flushed, []);
+  supervisor.stopAll();
+
+  // 3. Typed session reaching maxTurnsPerCall triggers onAutoEndCall instead of hanging
+  let autoEnded = 0;
+  const typedSupervisor = new RecognitionSupervisor({
+    createRecognition: () => ({ start: () => {}, stop: () => {}, abort: () => {} }),
+    onListeningChange: () => {},
+    onInterimTranscript: () => {},
+    onFinalTranscript: () => {},
+    onMicStatus: () => {},
+  });
+  const controller = new VoiceConversationController({
+    supervisor: typedSupervisor,
+    getTtsDriverForText: () => ({ driver: null, rate: 1.1, warning: null }),
+    fetchImpl: async () =>
+      Response.json({
+        ok: true,
+        reply: 'Shipping is free above ₹499.',
+        model: 'gemini-3.1-flash-lite',
+        fallbackUsed: false,
+        serverLatencyMs: 5,
+        modelCalls: 1,
+        toolLatencyMs: 0,
+        toolsUsed: [],
+        verifiedOrderId: null,
+        cancelledOrderId: null,
+        pendingCancelOrderId: null,
+        handoff: null,
+        detectedLanguage: 'English',
+        sessionToken: 'tok-typed',
+      }),
+    maxTurnsPerCall: 1,
+    onAutoEndCall: () => {
+      autoEnded += 1;
+    },
+    onStatusChange: () => {},
+    onMessagesChange: () => {},
+    onError: () => {},
+    onWarning: () => {},
+    onLatencyUpdate: () => {},
+    onSessionMetaChange: () => {},
+  });
+
+  controller.startSession({ voiceEnabled: false });
+  await controller.handleFinalTranscript('Turn 1 question', 100);
+  await controller.handleFinalTranscript('Turn 2 past cap', 200);
+  assert.strictEqual(autoEnded, 1);
+  controller.endSession();
+});

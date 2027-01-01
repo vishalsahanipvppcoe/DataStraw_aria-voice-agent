@@ -292,7 +292,7 @@ export function CallPanel({
 
     const controller = new VoiceConversationController({
       supervisor,
-      getTtsDriverForText: (text) => {
+      getTtsDriverForText: (text, detectedLanguage) => {
         const currentVoices =
           voicesRef.current.length > 0
             ? voicesRef.current
@@ -300,11 +300,16 @@ export function CallPanel({
               ? window.speechSynthesis.getVoices()
               : [];
 
+        const voiceLangSetting =
+          voiceSettingsRef.current.language === 'Auto-detect' && detectedLanguage
+            ? detectedLanguage
+            : voiceSettingsRef.current.language;
+
         const selection = selectFemaleVoiceForText(
           text,
           currentVoices,
           voiceSettingsRef.current.preferredVoiceName,
-          voiceSettingsRef.current.language,
+          voiceLangSetting,
         );
         if (!selection.canSpeak || !selection.voice) {
           return {
@@ -569,12 +574,18 @@ export function CallPanel({
 
   useEffect(() => {
     onCallActiveChange?.(isActive || isChecking);
+    return () => {
+      onCallActiveChange?.(false);
+    };
   }, [isActive, isChecking, onCallActiveChange]);
 
   useEffect(() => {
     onTurnBusyChange?.(
       (isActive || textSessionActive) && (turnStatus === 'Thinking' || turnStatus === 'Speaking'),
     );
+    return () => {
+      onTurnBusyChange?.(false);
+    };
   }, [isActive, textSessionActive, turnStatus, onTurnBusyChange]);
 
   const callStatusLabel = (() => {

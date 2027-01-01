@@ -784,7 +784,7 @@ export class RecognitionSupervisor {
 
   /**
    * Restarts active mic listening cleanly after a mid-call STT language toggle
-   * without counting against consecutive auto-restarts.
+   * without counting against consecutive auto-restarts or wiping the post-TTS echo guard.
    */
   switchRecognitionLanguage() {
     if (!this.callActive || this.pausedForTts) {
@@ -792,10 +792,14 @@ export class RecognitionSupervisor {
     }
     const wasSpeaking = this.speakingForBargeIn;
     const ariaText = this.activeAriaUtterance;
+    const savedEchoText = this.postTtsEchoGuardText;
+    const savedEchoUntil = this.postTtsEchoUntilMs;
     this.pauseForTts();
     if (wasSpeaking) {
       this.beginSpeaking(ariaText);
     } else {
+      this.postTtsEchoGuardText = savedEchoText;
+      this.postTtsEchoUntilMs = savedEchoUntil;
       this.resumeAfterTts();
     }
   }
@@ -1187,10 +1191,18 @@ export class RecognitionSupervisor {
           (this.bargeInHandler ?? this.callbacks.onBargeIn)?.(cutText);
         } else {
           if (this.bargeInSourceReply) {
-            const stripped = interruption(trimmed, this.bargeInSourceReply);
-            finalSegment = stripped ?? trimmed;
+            const sourceReply = this.bargeInSourceReply;
+            const stripped = interruption(trimmed, sourceReply);
             this.bargeInSourceReply = '';
             this.bargeInSeedText = '';
+            if (
+              stripped === null &&
+              (isPostTtsTailEcho(trimmed, sourceReply) ||
+                isPostTtsNoiseOrSingleEchoToken(trimmed, sourceReply))
+            ) {
+              return;
+            }
+            finalSegment = stripped ?? trimmed;
           }
           if (this.now() <= this.stopArtifactWindowUntilMs) {
             // Drop residual 1-word top-1 garbled artifact (e.g. "top") when an alternative matched
@@ -1416,7 +1428,10 @@ export interface ConversationMessage {
 
 export interface VoiceConversationCallbacks {
   supervisor: RecognitionSupervisor;
-  getTtsDriverForText: (text: string) => {
+  getTtsDriverForText: (
+    text: string,
+    detectedLanguage?: SupportedReplyLanguage,
+  ) => {
     driver: TtsDriver | null;
     rate: number;
     warning: string | null;
@@ -2153,7 +2168,7 @@ export class VoiceConversationController {
 
     this.clearSilenceTimer();
     const nowFn = this.cb.nowMs ?? (() => performance.now());
-    const ttsPlan = this.cb.getTtsDriverForText(text);
+    const ttsPlan = this.cb.getTtsDriverForText(text, this.detectedLanguage);
 
     if (ttsPlan.warning) {
       this.cb.onWarning(ttsPlan.warning);
@@ -2180,6 +2195,10 @@ export class VoiceConversationController {
           totalLatencyMs: serverMeta.serverLatencyMs,
           modelCalls: serverMeta.modelCalls,
         });
+      }
+      if (options?.endCallOnComplete) {
+        this.notifyAutoEndOnce(myGen);
+        return;
       }
       this.cb.onStatusChange('Idle');
       return;

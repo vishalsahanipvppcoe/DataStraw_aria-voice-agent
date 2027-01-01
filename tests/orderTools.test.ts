@@ -218,6 +218,21 @@ test('getEffectiveServerOrder applies Cancelled monotonically only to Processing
     }),
     false,
   );
+  // Policy Q&A modal sentences must not trigger false cancellation claims
+  assert.strictEqual(
+    containsUnauthorizedCancelledClaim(
+      'Orders can only be cancelled while Processing, and cannot be cancelled once Shipped.',
+      { toolSucceeded: false, verifiedOrderStatus: null },
+    ),
+    false,
+  );
+  assert.strictEqual(
+    containsUnauthorizedCancelledClaim(
+      'Yes, ORD-103 can still be cancelled while it is in Processing.',
+      { toolSucceeded: false, verifiedOrderStatus: 'Processing' },
+    ),
+    false,
+  );
 });
 
 test('executeTransferToHuman works unverified with zero PII and builds verified summaries from server facts only', () => {

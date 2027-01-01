@@ -1157,6 +1157,47 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
     return getGuardFallbackText('UNVERIFIED_CANCEL', targetLanguage);
   };
 
+  /**
+   * Detects replies that state Aria is actively connecting the customer right now
+   * (excluding polite offers or questions), so missing transfer_to_human calls still emit a handoff card.
+   */
+  const containsClaimedHumanTransfer = (replyText: string): boolean => {
+    const trimmed = replyText.trim();
+    if (!trimmed || /[?？]/.test(trimmed)) return false;
+    if (
+      /\b(?:would you like|shall i|do you want|can i connect|offer to connect|kya main|chahenge)\b|क्या मैं|चाहेंगे/iu.test(
+        trimmed,
+      )
+    ) {
+      return false;
+    }
+    return (
+      /\b(?:(?:i\s+am|i'm|am|now)\s+connecting\s+you|connecting\s+you\s+(?:right\s+now|now|directly\s+to|to\s+(?:a|an|our)\s+(?:human|person|agent|specialist|support\s+team))|transferring\s+you\s+(?:right\s+now|now|to\s+(?:a|an|our)\s+(?:human|person|agent)))\b/i.test(
+        trimmed,
+      ) ||
+      /\b(?:human\s+(?:support\s+)?(?:agent|person)\s+se\s+(?:abhi\s+)?connect\s+kar\s+rah[ia]\s+h[uo]+n?|aapko\s+(?:abhi\s+)?(?:ek\s+)?human\s+(?:agent|person)\s+se\s+connect\s+kar\s+rah[ia]\s+h[uo]+n?)\b/i.test(
+        trimmed,
+      ) ||
+      /(?:ह्यूमन|इंसान|मानव|सपोर्ट)\s*(?:एजेंट|व्यक्ति|टीम)?\s*से\s*(?:अभी\s*)?(?:कनेक्ट|जोड़|ट्रांसफर)\s*कर\s*रही\s*हूँ/u.test(
+        trimmed,
+      )
+    );
+  };
+
+  const inferTransferReasonCode = (customerMessage: string): string => {
+    if (
+      /\b(?:damag\w*|broken|defective|crack\w*|leak\w*|spoil\w*|tuta|toota|kharaab|kharab)\b|टूटा|खराब|डैमेज/iu.test(
+        customerMessage,
+      )
+    ) {
+      return 'DAMAGED_PRODUCT';
+    }
+    if (/\b(?:return\w*|refund\w*|wapas|exchange)\b|वापस|रिफंड/iu.test(customerMessage)) {
+      return 'RETURN_FOLLOWUP';
+    }
+    return 'CUSTOMER_REQUESTED_HUMAN';
+  };
+
   // Pending confirmation check runs FIRST: "Yes" ONLY counts on this very next turn.
   // Anything else clears pendingCancelOrderId immediately.
   if (sessionState.pendingCancelOrderId) {
@@ -1256,6 +1297,19 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
 
   if (firstTurn.result.kind === 'text') {
     const safeReply = sanitizeModelTextReply(firstTurn.result.reply);
+    if (
+      containsClaimedHumanTransfer(safeReply) &&
+      !(!hasConfiguredCustomInstructions && isDiscountQuery)
+    ) {
+      return handleTransferToHumanStep({
+        rawReasonCode: inferTransferReasonCode(validation.value.message),
+        priorTools: [],
+        modelCalls: 1,
+        model: firstTurn.model,
+        fallbackUsed: firstTurn.fallbackUsed,
+        toolStartMs: nowFn(),
+      });
+    }
     return buildSuccessResult({
       reply: safeReply,
       model: firstTurn.model,
@@ -1494,6 +1548,20 @@ export async function handleChatRequest(options: HandleChatOptions): Promise<Han
   }
 
   const safeSecondReply = sanitizeModelTextReply(secondTurn.result.reply);
+
+  if (
+    containsClaimedHumanTransfer(safeSecondReply) &&
+    !(!hasConfiguredCustomInstructions && isDiscountQuery)
+  ) {
+    return handleTransferToHumanStep({
+      rawReasonCode: inferTransferReasonCode(validation.value.message),
+      priorTools: toolsUsed,
+      modelCalls: 2,
+      model: secondTurn.model,
+      fallbackUsed: firstTurn.fallbackUsed || secondTurn.fallbackUsed,
+      toolStartMs: nowFn(),
+    });
+  }
 
   return buildSuccessResult({
     reply: safeSecondReply,

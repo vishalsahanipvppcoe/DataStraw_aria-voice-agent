@@ -96,4 +96,15 @@ test('extractCustomerOrderIds and extractCustomerPhoneLast4s combine half-given 
   assert.deepStrictEqual(extractCustomerOrderIds(['one zero three']), ['ORD-103']);
   assert.deepStrictEqual(extractCustomerOrderIds(['What about ₹499 shipping?']), []);
   assert.deepStrictEqual(extractCustomerOrderIds(['1177']), []);
+
+  // Phone suffixes and currency values in sentences mentioning "order" must never become ORD-XXX
+  assert.deepStrictEqual(extractCustomerOrderIds(['Check order 103, phone 1177']), ['ORD-103']);
+  assert.deepStrictEqual(
+    extractCustomerOrderIds(['The phone for my order ends in 1177']),
+    [],
+  );
+  assert.deepStrictEqual(
+    extractCustomerOrderIds(['Is shipping free if my order is 499?']),
+    [],
+  );
 });

@@ -1267,3 +1267,97 @@ test('Damaged-item reports ask once for verification before escalating, while st
     assert.strictEqual(turn2.body.handoff?.reasonCode, 'DAMAGED_PRODUCT');
   }
 });
+
+test('Server emits structured handoff card if model claims live transfer in text after get_order_details, while ignoring polite offers', async () => {
+  let callIndex = 0;
+  const claimedTransferRes = await handleChatRequest({
+    rawBody: {
+      message: 'Mera ORD-106 damaged aaya hai, phone 2468, human agent se connect karo',
+      history: [],
+      callSessionId: 'call-claimed-transfer',
+      voiceSettings: { tone: 'Friendly', replyLength: 'Short', language: 'Hinglish' },
+    },
+    apiKey: 'test-key',
+    fetchImpl: async () => {
+      callIndex += 1;
+      if (callIndex === 1) {
+        return Response.json({
+          candidates: [
+            {
+              content: {
+                role: 'model',
+                parts: [
+                  {
+                    functionCall: {
+                      name: 'get_order_details',
+                      args: { order_id: 'ORD-106', phone_last4: '2468' },
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        });
+      }
+      return Response.json({
+        candidates: [
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  text: 'Imran ji, replacement ke liye photos ki zaroorat hogi, isliye main aapko abhi ek human agent se connect kar rahi hoon.',
+                },
+              ],
+            },
+          },
+        ],
+      });
+    },
+  });
+
+  assert.strictEqual(claimedTransferRes.httpStatus, 200);
+  assert.ok(claimedTransferRes.body.ok);
+  if (claimedTransferRes.body.ok) {
+    assert.deepStrictEqual(claimedTransferRes.body.toolsUsed, [
+      'get_order_details',
+      'transfer_to_human',
+    ]);
+    assert.strictEqual(claimedTransferRes.body.handoff?.verified, true);
+    assert.strictEqual(claimedTransferRes.body.handoff?.customerName, 'Imran Khan');
+    assert.strictEqual(claimedTransferRes.body.handoff?.orderId, 'ORD-106');
+    assert.strictEqual(claimedTransferRes.body.handoff?.reasonCode, 'DAMAGED_PRODUCT');
+  }
+
+  // Polite offer question must NOT trigger a premature handoff card
+  const offerRes = await handleChatRequest({
+    rawBody: {
+      message: 'Do you sell hair oil?',
+      history: [],
+      callSessionId: 'call-offer-only',
+    },
+    apiKey: 'test-key',
+    fetchImpl: async () =>
+      Response.json({
+        candidates: [
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  text: "I don't have information on hair oil. Would you like me to connect you to a human agent?",
+                },
+              ],
+            },
+          },
+        ],
+      }),
+  });
+
+  assert.strictEqual(offerRes.httpStatus, 200);
+  assert.ok(offerRes.body.ok);
+  if (offerRes.body.ok) {
+    assert.deepStrictEqual(offerRes.body.toolsUsed, []);
+    assert.strictEqual(offerRes.body.handoff, null);
+  }
+});
